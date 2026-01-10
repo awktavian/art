@@ -1311,6 +1311,97 @@ body {
         transparent
     );
 }
+
+/* === PRESENTATION CONTROLS BAR === */
+#controls-bar {
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    height: 60px;
+    background: linear-gradient(to top, rgba(0,0,0,0.95) 0%, rgba(0,0,0,0.8) 100%);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 20px;
+    z-index: 10000;
+    padding: 0 40px;
+    border-top: 1px solid rgba(74, 158, 255, 0.3);
+    font-family: 'IBM Plex Sans', sans-serif;
+    opacity: 0;
+    transition: opacity 300ms ease;
+}
+
+body:hover #controls-bar,
+#controls-bar:focus-within,
+#controls-bar.visible {
+    opacity: 1;
+}
+
+#controls-bar button {
+    background: rgba(74, 158, 255, 0.15);
+    border: 1px solid rgba(74, 158, 255, 0.4);
+    color: #ffffff;
+    padding: 8px 20px;
+    border-radius: 6px;
+    font-size: 14px;
+    font-family: inherit;
+    cursor: pointer;
+    transition: all 200ms ease;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+
+#controls-bar button:hover {
+    background: rgba(74, 158, 255, 0.3);
+    border-color: rgba(74, 158, 255, 0.8);
+    transform: translateY(-2px);
+}
+
+#controls-bar button:active {
+    transform: translateY(0);
+}
+
+#controls-bar .slide-counter {
+    color: rgba(255, 255, 255, 0.7);
+    font-size: 14px;
+    min-width: 100px;
+    text-align: center;
+}
+
+#controls-bar .progress-bar {
+    flex: 1;
+    max-width: 400px;
+    height: 6px;
+    background: rgba(255, 255, 255, 0.2);
+    border-radius: 3px;
+    overflow: hidden;
+    cursor: pointer;
+}
+
+#controls-bar .progress-fill {
+    height: 100%;
+    background: linear-gradient(90deg, #4a9eff, #00f0ff);
+    width: 0%;
+    transition: width 300ms ease;
+}
+
+#controls-bar .keyboard-hint {
+    color: rgba(255, 255, 255, 0.5);
+    font-size: 12px;
+    margin-left: 20px;
+}
+
+#controls-bar kbd {
+    background: rgba(255, 255, 255, 0.1);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    border-radius: 3px;
+    padding: 2px 6px;
+    font-family: 'IBM Plex Mono', monospace;
+    font-size: 11px;
+}
+
 </style>
 
 </head>
@@ -1768,6 +1859,125 @@ body {
             }
         };
     
+
+        // === KEYBOARD NAVIGATION & CONTROLS ===
+        const totalSlides = slides.length;
+        const slideCounter = document.getElementById('slide-counter');
+        const progressFill = document.getElementById('progress-fill');
+        const progressBar = document.getElementById('progress-bar');
+        const btnPrev = document.getElementById('btn-prev');
+        const btnNext = document.getElementById('btn-next');
+        
+        function updateControls() {
+            const num = currentSlide + 1;
+            slideCounter.textContent = num + ' / ' + totalSlides;
+            progressFill.style.width = ((num / totalSlides) * 100) + '%';
+        }
+        
+        function goToSlide(index) {
+            if (index >= 0 && index < totalSlides) {
+                window.showSlide(index);
+                updateControls();
+            }
+        }
+        
+        function nextSlide() {
+            goToSlide(currentSlide + 1);
+        }
+        
+        function prevSlide() {
+            goToSlide(currentSlide - 1);
+        }
+        
+        // Keyboard navigation
+        document.addEventListener('keydown', function(e) {
+            switch(e.key) {
+                case 'ArrowRight':
+                case 'PageDown':
+                case ' ':
+                    e.preventDefault();
+                    nextSlide();
+                    break;
+                case 'ArrowLeft':
+                case 'PageUp':
+                    e.preventDefault();
+                    prevSlide();
+                    break;
+                case 'Home':
+                    e.preventDefault();
+                    goToSlide(0);
+                    break;
+                case 'End':
+                    e.preventDefault();
+                    goToSlide(totalSlides - 1);
+                    break;
+                case 'f':
+                case 'F':
+                    // Toggle fullscreen
+                    if (document.fullscreenElement) {
+                        document.exitFullscreen();
+                    } else {
+                        document.documentElement.requestFullscreen();
+                    }
+                    break;
+            }
+        });
+        
+        // Button clicks
+        btnPrev.addEventListener('click', prevSlide);
+        btnNext.addEventListener('click', nextSlide);
+        
+        // Progress bar click
+        progressBar.addEventListener('click', function(e) {
+            const rect = progressBar.getBoundingClientRect();
+            const percent = (e.clientX - rect.left) / rect.width;
+            const targetSlide = Math.floor(percent * totalSlides);
+            goToSlide(targetSlide);
+        });
+        
+        // Initialize
+        updateControls();
+        
+        // Show controls on any interaction
+        let controlsTimeout;
+        document.addEventListener('mousemove', function() {
+            document.getElementById('controls-bar').classList.add('visible');
+            clearTimeout(controlsTimeout);
+            controlsTimeout = setTimeout(function() {
+                document.getElementById('controls-bar').classList.remove('visible');
+            }, 3000);
+        });
+    
     </script>
+
+    <!-- PRESENTATION CONTROLS -->
+    <div id="controls-bar" class="visible">
+        <button id="btn-prev" title="Previous slide (←)">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M15 18l-6-6 6-6"/>
+            </svg>
+            Prev
+        </button>
+        
+        <div class="progress-bar" id="progress-bar">
+            <div class="progress-fill" id="progress-fill"></div>
+        </div>
+        
+        <span class="slide-counter" id="slide-counter">1 / 10</span>
+        
+        <button id="btn-next" title="Next slide (→)">
+            Next
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M9 18l6-6-6-6"/>
+            </svg>
+        </button>
+        
+        <span class="keyboard-hint">
+            <kbd>←</kbd> <kbd>→</kbd> Navigate &nbsp;
+            <kbd>Home</kbd> First &nbsp;
+            <kbd>End</kbd> Last
+        </span>
+    </div>
+
 </body>
 </html>
