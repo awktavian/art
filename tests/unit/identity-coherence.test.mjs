@@ -304,6 +304,29 @@ test("only lib/design-tokens.js may declare a COLONY_COLORS object literal; swep
   }
 });
 
+// ── T8b: the DEBT-design-tokens.md consumer edge is pinned ───────────────────
+// tests/unit/identity-coherence.test.mjs T8 already names this file in its
+// fork failure message, and lib/design-tokens.js + patent-portfolio/lib/
+// typography.js cite it in provenance comments — but nothing failed if the
+// DEBT doc disappeared. This pins its existence and the three load-bearing
+// sections so the path-string consumer edges stay live (code-map saw zero
+// import edges; these are prose pointers, so a file-existence test is the edge).
+test("patent-portfolio/DEBT-design-tokens.md exists and carries its load-bearing sections", () => {
+  const debtPath = join(REPO, "patent-portfolio", "DEBT-design-tokens.md");
+  assert.ok(existsSync(debtPath),
+    "patent-portfolio/DEBT-design-tokens.md is gone — lib/design-tokens.js, patent-portfolio/lib/typography.js and this test's T8 message all point at it; restore it or retire those pointers");
+  const src = readFileSync(debtPath, "utf8");
+  // Canonical waddle SSOT pointer.
+  assert.match(src, /awkronos-waddle\/packages\/design-tokens/,
+    "DEBT-design-tokens.md must name the waddle canonical (packages/design-tokens)");
+  // The swept residual-forks table (evidence for the T8 fork gate).
+  assert.match(src, /## Residual forks/,
+    "DEBT-design-tokens.md must carry the Residual forks section the T8 gate cites");
+  // The cross-repo open item that patent-portfolio/DEBT-museum-navigation-duplication.md item 2 cites.
+  assert.match(src.replace(/\s+/g, " "), /projects\/awkronos\/patents` mirror/,
+    "DEBT-design-tokens.md must keep the awkronos/patents mirror open item cited by DEBT-museum-navigation-duplication.md");
+});
+
 // ── T10: steamboat-willie project voice is a Forge derivation ─────────────
 // DICT-C handoff 2026-09-29: the page already sends project='steamboat-willie'
 // (steamboat-willie.html:276). The registry entry must extend forge and carry
