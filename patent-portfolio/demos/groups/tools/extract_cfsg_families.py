@@ -307,6 +307,10 @@ def parse_order_defs(root, out, led):
     for key in [a[0] for a in ORD_ARMS] + ["ordTits"]:
         d = found[key]
         ptr = "/lieFamilies/%s" % key
+        # The node pointer layout.js hands describe.js is ptr itself (not the
+        # /formula child): prov.at(ptr) must resolve, or describeNode's
+        # `provenanceCite` is null by construction.
+        led.cite(ptr, rel, d["start"])
         led.cite(ptr + "/formula", rel, d["start"])
         fam = {"id": key, "displayName": d["label"], "params": d["params"],
                "formula": d["formula"], "rankRule": d["rankRule"],
