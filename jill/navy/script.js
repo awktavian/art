@@ -61,16 +61,33 @@ window.showMissingImage = showMissingImage;
         return all;
     }
 
+    // The navy key owns this page's writes. Reads union every gallery's key
+    // (the footer count spans galleries), so a write must NOT copy the union
+    // into the navy key (that cloned other galleries' hearts here), and an
+    // un-heart must clear the id from every key or the union keeps it hearted.
+    function readHeartKey(key) {
+        try {
+            const hearts = JSON.parse(localStorage.getItem(key) || '[]');
+            return Array.isArray(hearts) ? hearts : [];
+        } catch { return []; }
+    }
+
+    function writeHeartKey(key, ids) {
+        try { localStorage.setItem(key, JSON.stringify(ids)); }
+        catch (e) { console.warn('navy: could not save hearts:', e); }
+    }
+
     function saveHeartedItem(productId) {
-        const hearts = getHeartedItems();
-        hearts.add(productId);
-        localStorage.setItem(HEARTS_KEYS.navy, JSON.stringify([...hearts]));
+        const own = new Set(readHeartKey(HEARTS_KEYS.navy));
+        own.add(productId);
+        writeHeartKey(HEARTS_KEYS.navy, [...own]);
     }
 
     function removeHeartedItem(productId) {
-        const hearts = getHeartedItems();
-        hearts.delete(productId);
-        localStorage.setItem(HEARTS_KEYS.navy, JSON.stringify([...hearts]));
+        Object.values(HEARTS_KEYS).forEach(key => {
+            const ids = readHeartKey(key);
+            if (ids.includes(productId)) writeHeartKey(key, ids.filter(h => h !== productId));
+        });
     }
 
     function isHearted(productId) {
