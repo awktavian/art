@@ -269,17 +269,17 @@ test("navigation twin: body identity and divergence give the same verdict from e
       else assert.match(digest, /^[0-9a-f]{64}$/, `${label}: ${digestField} is not 64 hex`);
     }
   }
-  assert.equal(dFwd.hunks, dRev.hunks, `hunk count is not direction-independent: ${dFwd.hunks} vs ${dRev.hunks}`);
-  assert.equal(
-    dFwd.art_only_lines,
-    dRev.patents_only_lines,
-    `art-only ${dFwd.art_only_lines} != reverse patents-only ${dRev.patents_only_lines}`,
-  );
-  assert.equal(
-    dFwd.patents_only_lines,
-    dRev.art_only_lines,
-    `patents-only ${dFwd.patents_only_lines} != reverse art-only ${dRev.art_only_lines}`,
-  );
+  // Direction-independence of the diff COUNTS holds only where the answer is "no difference".
+  // /usr/bin/diff does not promise a minimal or unique edit script, so on a genuinely diverged
+  // pair each direction may split hunks and pool lines differently (measured on the live mirror
+  // body: 3 vs 4 hunks, 18 art-only vs 17 reverse patents-only lines, same pair). Claiming
+  // symmetry there would be a claim this instrument does not support; the forward direction is
+  // what the register pins, asserted below.
+  assert.equal(dFwd.hunks === 0, dRev.hunks === 0, `diff disagrees on whether the pair differs: ${dFwd.hunks} vs ${dRev.hunks} hunks`);
+  if (dFwd.hunks === 0) {
+    assert.equal(dFwd.art_only_lines, dRev.patents_only_lines);
+    assert.equal(dFwd.patents_only_lines, dRev.art_only_lines);
+  }
   // The register recorded the forward direction; this run must reproduce it.
   assert.equal(dFwd.hunks, NAV.divergence.hunks, "divergence hunks drifted from the register");
   assert.equal(
