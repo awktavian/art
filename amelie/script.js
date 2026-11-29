@@ -40,6 +40,35 @@ function initializeGallery() {
     updateFooterStats();
 }
 
+// === HTML Escaping (KGF-ART-RISK-15c570) ===
+// gallery.json values are untrusted text: every field interpolated into
+// innerHTML — including inside attributes — passes escapeHtml(), and a
+// product_url is emitted only for an http:/https: URL. Escape & first.
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+// Returns the URL only when it parses and is exactly http: or https:;
+// anything else (javascript:, data:, protocol-relative, garbage) is null
+// so no link/href is emitted at all — never an empty <a href="">.
+function safeProductUrl(raw) {
+    if (!raw) return null;
+    let parsed;
+    try {
+        parsed = new URL(raw);
+    } catch {
+        return null;
+    }
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:')
+        ? parsed.href
+        : null;
+}
+
 // === Product Rendering ===
 
 // The category list is the content source's, not this file's.
@@ -100,44 +129,46 @@ function renderProducts() {
 function createProductCard(product) {
     const isCenterpiece = product.is_centerpiece;
     const isLiked = getLikedStatus(product.id) || product.liked;
+    const safeId = escapeHtml(product.id);
     const imagePath = product.local_image
-        ? `./images/${product.local_image}`
+        ? `./images/${escapeHtml(product.local_image)}`
         : '';
 
     const badgeHTML = product.badge
-        ? `<span class="product-badge ${isLiked ? 'liked' : ''} ${isCenterpiece ? 'centerpiece-badge' : ''}">${product.badge}</span>`
+        ? `<span class="product-badge ${isLiked ? 'liked' : ''} ${isCenterpiece ? 'centerpiece-badge' : ''}">${escapeHtml(product.badge)}</span>`
         : '';
 
     const heartHTML = `<button class="heart-btn ${isLiked ? 'active' : ''}"
-        onclick="event.stopPropagation(); toggleHeart('${product.id}')"
+        onclick="event.stopPropagation(); toggleHeart('${safeId}')"
         aria-label="${isLiked ? 'Remove from favorites' : 'Add to favorites'}">
         <span class="heart-icon">${isLiked ? '❤️' : '🤍'}</span>
     </button>`;
 
     const imageHTML = imagePath
-        ? `<img class="product-image" src="${imagePath}" alt="${product.name}" loading="lazy">`
+        ? `<img class="product-image" src="${imagePath}" alt="${escapeHtml(product.name)}" loading="lazy">`
         : `<div class="product-image placeholder-image">${getPlaceholderEmoji(product.category)}</div>`;
 
-    // Direct link to product - clickable!
-    const productLink = product.product_url
-        ? `<a href="${product.product_url}" target="_blank" rel="noopener" class="product-link" onclick="event.stopPropagation()">Voir →</a>`
+    // Direct link to product - clickable! Only for http:/https: URLs.
+    const safeUrl = safeProductUrl(product.product_url);
+    const productLink = safeUrl
+        ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" class="product-link" onclick="event.stopPropagation()">Voir →</a>`
         : '';
 
     return `
         <article class="product-card ${isCenterpiece ? 'centerpiece' : ''} ${isLiked ? 'is-liked' : ''} reveal"
-                 data-product-id="${product.id}"
-                 onclick="openProductModal('${product.id}')">
+                 data-product-id="${safeId}"
+                 onclick="openProductModal('${safeId}')">
             <div class="product-image-container">
                 ${imageHTML}
                 ${badgeHTML}
                 ${heartHTML}
             </div>
             <div class="product-content">
-                <span class="product-brand">${product.brand}</span>
-                <h3 class="product-name">${product.name}</h3>
-                <p class="product-description">${product.description}</p>
+                <span class="product-brand">${escapeHtml(product.brand)}</span>
+                <h3 class="product-name">${escapeHtml(product.name)}</h3>
+                <p class="product-description">${escapeHtml(product.description)}</p>
                 <div class="product-footer">
-                    <span class="product-price">${product.price_display}</span>
+                    <span class="product-price">${escapeHtml(product.price_display)}</span>
                     ${productLink}
                 </div>
             </div>
@@ -162,17 +193,17 @@ function renderOutfitFormulas() {
     
     grid.innerHTML = galleryData.outfit_formulas.map(formula => `
         <article class="formula-card reveal">
-            <h3 class="formula-name">${formula.name}</h3>
-            <p class="formula-description">${formula.description}</p>
+            <h3 class="formula-name">${escapeHtml(formula.name)}</h3>
+            <p class="formula-description">${escapeHtml(formula.description)}</p>
             <div class="formula-items">
                 ${formula.products.map(productId => {
                     const product = galleryData.products.find(p => p.id === productId);
-                    return product 
-                        ? `<span class="formula-item">${product.name}</span>`
+                    return product
+                        ? `<span class="formula-item">${escapeHtml(product.name)}</span>`
                         : '';
                 }).join('')}
             </div>
-            <div class="formula-mood">✦ ${formula.mood}</div>
+            <div class="formula-mood">✦ ${escapeHtml(formula.mood)}</div>
         </article>
     `).join('');
 }
@@ -298,7 +329,13 @@ function openProductModal(productId) {
     modal.querySelector('.modal-title').textContent = product.name;
     modal.querySelector('.modal-description').textContent = product.description;
     modal.querySelector('.modal-price').textContent = product.price_display;
-    modal.querySelector('.modal-link').href = product.product_url || '#';
+    const modalLink = modal.querySelector('.modal-link');
+    const safeUrl = safeProductUrl(product.product_url);
+    if (safeUrl) {
+        modalLink.href = safeUrl;
+    } else {
+        modalLink.removeAttribute('href');
+    }
     
     // Image
     const imgContainer = modal.querySelector('.modal-image');
@@ -323,7 +360,7 @@ function openProductModal(productId) {
             return;
         }
         el.hidden = false;
-        el.innerHTML = `<strong>${label}:</strong> ${value}`;
+        el.innerHTML = `<strong>${escapeHtml(label)}:</strong> ${escapeHtml(value)}`;
     };
     setMeta('.modal-maker', 'Maker', product.maker);
     setMeta('.modal-material', 'Material', product.material);
@@ -333,7 +370,7 @@ function openProductModal(productId) {
     const badgesContainer = modal.querySelector('.modal-badges');
     let badgesHTML = '';
     if (product.badge) {
-        badgesHTML += `<span class="product-badge">${product.badge}</span>`;
+        badgesHTML += `<span class="product-badge">${escapeHtml(product.badge)}</span>`;
     }
     if (product.liked) {
         badgesHTML += `<span class="product-badge liked">❤️ Jill's Pick</span>`;
