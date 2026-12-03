@@ -3434,17 +3434,28 @@
     </style>
 
     <script>
+        // ==================== PREFERS REDUCED MOTION CHECK ====================
+        const prefersReducedMotion = typeof window.matchMedia === 'function'
+            ? window.matchMedia('(prefers-reduced-motion: reduce)')
+            : { matches: false };
+        if (prefersReducedMotion.matches) {
+            document.querySelectorAll('canvas').forEach(c => { c.style.display = 'none'; });
+        }
+
+        const hasHoverPointer = typeof window.matchMedia === 'function'
+            && window.matchMedia('(hover: hover)').matches;
+
         // ==================== CURSOR ====================
         const cursor = document.querySelector('.cursor');
         const cursorDot = document.querySelector('.cursor-dot');
         let mouseX = 0, mouseY = 0, cursorX = 0, cursorY = 0;
-        
-        if (window.matchMedia('(hover: hover)').matches) {
+
+        if (hasHoverPointer && !prefersReducedMotion.matches && cursor && cursorDot) {
             document.addEventListener('mousemove', e => {
                 mouseX = e.clientX;
                 mouseY = e.clientY;
             });
-            
+
             function animateCursor() {
                 const ease = 0.12;
                 cursorX += (mouseX - cursorX) * ease;
@@ -3456,13 +3467,13 @@
                 requestAnimationFrame(animateCursor);
             }
             animateCursor();
-            
+
             // Hover states
             document.querySelectorAll('a, button, .discipline-card, .workflow-card, .integration-category, .automation-card, .fano-colony, .consensus-node').forEach(el => {
                 el.addEventListener('mouseenter', () => cursor.classList.add('hovering'));
                 el.addEventListener('mouseleave', () => cursor.classList.remove('hovering'));
             });
-            
+
             // Discipline card colony colors
             document.querySelectorAll('.discipline-card').forEach(card => {
                 card.addEventListener('mouseenter', () => {
@@ -3475,304 +3486,318 @@
                 });
             });
         }
-        
+
         // ==================== PROGRESS BAR ====================
         const progressBar = document.querySelector('.progress-bar');
-        window.addEventListener('scroll', () => {
-            const progress = (window.scrollY / (document.documentElement.scrollHeight - window.innerHeight)) * 100;
-            progressBar.style.width = progress + '%';
-        });
-        
+        if (progressBar) {
+            window.addEventListener('scroll', () => {
+                const scrollRange = document.documentElement.scrollHeight - window.innerHeight;
+                const progress = scrollRange > 0
+                    ? Math.max(0, Math.min(100, (window.scrollY / scrollRange) * 100))
+                    : 0;
+                progressBar.style.width = progress + '%';
+            }, { passive: true });
+        }
+
         // ==================== SCROLL REVEAL ====================
-        const sectionObserver = new IntersectionObserver((entries) => {
-            entries.forEach(entry => {
-                if (entry.isIntersecting) {
-                    entry.target.classList.add('visible');
-                    
-                    // Animate automation bars
-                    entry.target.querySelectorAll('.automation-fill').forEach(fill => {
-                        setTimeout(() => fill.classList.add('animate'), 300);
-                    });
-                    
-                    // Animate automation rings
-                    entry.target.querySelectorAll('.automation-ring-fill').forEach(ring => {
-                        setTimeout(() => ring.classList.add('animate'), 300);
-                    });
-                    
-                    // Animate workflow steps
-                    entry.target.querySelectorAll('.workflow-step').forEach((step, i) => {
-                        setTimeout(() => step.classList.add('animate'), i * 89);
-                    });
-                }
-            });
-        }, { threshold: 0.15 });
-        
-        document.querySelectorAll('.section-content').forEach(s => sectionObserver.observe(s));
-        
+        if (typeof IntersectionObserver === 'function') {
+            const sectionObserver = new IntersectionObserver((entries) => {
+                entries.forEach(entry => {
+                    if (entry.isIntersecting) {
+                        entry.target.classList.add('visible');
+
+                        // Animate automation bars
+                        entry.target.querySelectorAll('.automation-fill').forEach(fill => {
+                            setTimeout(() => fill.classList.add('animate'), 300);
+                        });
+
+                        // Animate automation rings
+                        entry.target.querySelectorAll('.automation-ring-fill').forEach(ring => {
+                            setTimeout(() => ring.classList.add('animate'), 300);
+                        });
+
+                        // Animate workflow steps
+                        entry.target.querySelectorAll('.workflow-step').forEach((step, i) => {
+                            setTimeout(() => step.classList.add('animate'), i * 89);
+                        });
+                    }
+                });
+            }, { threshold: 0.15 });
+
+            document.querySelectorAll('.section-content').forEach(s => sectionObserver.observe(s));
+        }
+
         // ==================== HERO CANVAS ====================
         const heroCanvas = document.getElementById('hero-canvas');
-        if (heroCanvas) {
+        if (heroCanvas && !prefersReducedMotion.matches && typeof heroCanvas.getContext === 'function') {
             const ctx = heroCanvas.getContext('2d');
-            
-            function resizeHeroCanvas() {
-                heroCanvas.width = window.innerWidth;
-                heroCanvas.height = window.innerHeight;
-            }
-            resizeHeroCanvas();
-            window.addEventListener('resize', resizeHeroCanvas);
-            
-            // Fano plane geometry
-            const colonies = [
-                { name: 'spark', color: '#FFB800', angle: 0 },
-                { name: 'forge', color: '#FF6B35', angle: Math.PI * 2 / 7 },
-                { name: 'flow', color: '#00D4AA', angle: Math.PI * 4 / 7 },
-                { name: 'nexus', color: '#9B7EDE', angle: Math.PI * 6 / 7 },
-                { name: 'beacon', color: '#4ECDC4', angle: Math.PI * 8 / 7 },
-                { name: 'grove', color: '#7EDE9B', angle: Math.PI * 10 / 7 },
-                { name: 'crystal', color: '#FF00FF', angle: Math.PI * 12 / 7 }
-            ];
-            
-            // Fano lines (each line connects 3 points)
-            const fanoLines = [
-                [0, 1, 3], // spark-forge-nexus
-                [1, 2, 4], // forge-flow-beacon
-                [2, 3, 5], // flow-nexus-grove
-                [3, 4, 6], // nexus-beacon-crystal
-                [4, 5, 0], // beacon-grove-spark
-                [5, 6, 1], // grove-crystal-forge
-                [6, 0, 2]  // crystal-spark-flow
-            ];
-            
-            let time = 0;
-            
-            function drawHero(t) {
-                time = t * 0.0001;
-                ctx.fillStyle = 'rgba(10, 10, 15, 0.15)';
-                ctx.fillRect(0, 0, heroCanvas.width, heroCanvas.height);
-                
-                const cx = heroCanvas.width / 2;
-                const cy = heroCanvas.height / 2;
-                const radius = Math.min(heroCanvas.width, heroCanvas.height) * 0.3;
-                
-                // Calculate colony positions
-                const positions = colonies.map((colony, i) => {
-                    const angle = colony.angle + time * 0.5;
-                    return {
-                        x: cx + Math.cos(angle) * radius,
-                        y: cy + Math.sin(angle) * radius,
-                        color: colony.color
-                    };
-                });
-                
-                // Draw Fano lines
-                fanoLines.forEach((line, lineIndex) => {
-                    const lineProgress = (Math.sin(time * 2 + lineIndex * 0.5) + 1) / 2;
+            if (ctx) {
+                function resizeHeroCanvas() {
+                    heroCanvas.width = Math.max(1, window.innerWidth || 0);
+                    heroCanvas.height = Math.max(1, window.innerHeight || 0);
+                }
+                resizeHeroCanvas();
+                window.addEventListener('resize', resizeHeroCanvas);
+
+                // Fano plane geometry
+                const colonies = [
+                    { name: 'spark', color: '#FFB800', angle: 0 },
+                    { name: 'forge', color: '#FF6B35', angle: Math.PI * 2 / 7 },
+                    { name: 'flow', color: '#00D4AA', angle: Math.PI * 4 / 7 },
+                    { name: 'nexus', color: '#9B7EDE', angle: Math.PI * 6 / 7 },
+                    { name: 'beacon', color: '#4ECDC4', angle: Math.PI * 8 / 7 },
+                    { name: 'grove', color: '#7EDE9B', angle: Math.PI * 10 / 7 },
+                    { name: 'crystal', color: '#FF00FF', angle: Math.PI * 12 / 7 }
+                ];
+
+                // Fano lines (each line connects 3 points)
+                const fanoLines = [
+                    [0, 1, 3], // spark-forge-nexus
+                    [1, 2, 4], // forge-flow-beacon
+                    [2, 3, 5], // flow-nexus-grove
+                    [3, 4, 6], // nexus-beacon-crystal
+                    [4, 5, 0], // beacon-grove-spark
+                    [5, 6, 1], // grove-crystal-forge
+                    [6, 0, 2]  // crystal-spark-flow
+                ];
+
+                let time = 0;
+
+                function drawHero(t) {
+                    time = t * 0.0001;
+                    ctx.fillStyle = 'rgba(10, 10, 15, 0.15)';
+                    ctx.fillRect(0, 0, heroCanvas.width, heroCanvas.height);
+
+                    const cx = heroCanvas.width / 2;
+                    const cy = heroCanvas.height / 2;
+                    const radius = Math.max(1, Math.min(heroCanvas.width, heroCanvas.height) * 0.3);
+
+                    // Calculate colony positions
+                    const positions = colonies.map((colony) => {
+                        const angle = colony.angle + time * 0.5;
+                        return {
+                            x: cx + Math.cos(angle) * radius,
+                            y: cy + Math.sin(angle) * radius,
+                            color: colony.color
+                        };
+                    });
+
+                    // Draw Fano lines
+                    fanoLines.forEach((line, lineIndex) => {
+                        const lineProgress = (Math.sin(time * 2 + lineIndex * 0.5) + 1) / 2;
+                        ctx.beginPath();
+                        ctx.moveTo(positions[line[0]].x, positions[line[0]].y);
+                        ctx.lineTo(positions[line[1]].x, positions[line[1]].y);
+                        ctx.lineTo(positions[line[2]].x, positions[line[2]].y);
+                        ctx.closePath();
+                        ctx.strokeStyle = `rgba(212, 175, 55, ${0.1 + lineProgress * 0.2})`;
+                        ctx.lineWidth = 1;
+                        ctx.stroke();
+                    });
+
+                    // Draw center circle (inscribed)
+                    const inscribedRadius = Math.max(1, radius * 0.4);
                     ctx.beginPath();
-                    ctx.moveTo(positions[line[0]].x, positions[line[0]].y);
-                    ctx.lineTo(positions[line[1]].x, positions[line[1]].y);
-                    ctx.lineTo(positions[line[2]].x, positions[line[2]].y);
-                    ctx.closePath();
-                    ctx.strokeStyle = `rgba(212, 175, 55, ${0.1 + lineProgress * 0.2})`;
+                    ctx.arc(cx, cy, inscribedRadius, 0, Math.PI * 2);
+                    ctx.strokeStyle = `rgba(212, 175, 55, ${0.1 + Math.sin(time * 3) * 0.1})`;
                     ctx.lineWidth = 1;
                     ctx.stroke();
-                });
-                
-                // Draw center circle (inscribed)
-                const inscribedRadius = radius * 0.4;
-                ctx.beginPath();
-                ctx.arc(cx, cy, inscribedRadius, 0, Math.PI * 2);
-                ctx.strokeStyle = `rgba(212, 175, 55, ${0.1 + Math.sin(time * 3) * 0.1})`;
-                ctx.lineWidth = 1;
-                ctx.stroke();
-                
-                // Draw colony points
-                positions.forEach((pos, i) => {
-                    const pulse = 4 + Math.sin(time * 3 + i) * 2;
-                    
-                    // Glow
-                    const glow = ctx.createRadialGradient(pos.x, pos.y, 0, pos.x, pos.y, pulse * 4);
-                    glow.addColorStop(0, pos.color + '60');
-                    glow.addColorStop(1, pos.color + '00');
-                    ctx.fillStyle = glow;
-                    ctx.beginPath();
-                    ctx.arc(pos.x, pos.y, pulse * 4, 0, Math.PI * 2);
-                    ctx.fill();
-                    
-                    // Point
-                    ctx.fillStyle = pos.color;
-                    ctx.beginPath();
-                    ctx.arc(pos.x, pos.y, pulse, 0, Math.PI * 2);
-                    ctx.fill();
-                });
-                
-                // Draw floating particles
-                for (let i = 0; i < 30; i++) {
-                    const particleAngle = time * 0.3 + i * 0.5;
-                    const particleRadius = radius * (0.5 + Math.sin(time + i) * 0.3);
-                    const px = cx + Math.cos(particleAngle) * particleRadius;
-                    const py = cy + Math.sin(particleAngle) * particleRadius;
-                    const alpha = 0.1 + Math.sin(time * 2 + i) * 0.1;
-                    
-                    ctx.fillStyle = `rgba(212, 175, 55, ${alpha})`;
-                    ctx.beginPath();
-                    ctx.arc(px, py, 1.5, 0, Math.PI * 2);
-                    ctx.fill();
+
+                    // Draw colony points
+                    positions.forEach((pos, i) => {
+                        const pulse = Math.max(1, 4 + Math.sin(time * 3 + i) * 2);
+
+                        // Glow
+                        const glow = ctx.createRadialGradient(pos.x, pos.y, 0, pos.x, pos.y, pulse * 4);
+                        glow.addColorStop(0, pos.color + '60');
+                        glow.addColorStop(1, pos.color + '00');
+                        ctx.fillStyle = glow;
+                        ctx.beginPath();
+                        ctx.arc(pos.x, pos.y, pulse * 4, 0, Math.PI * 2);
+                        ctx.fill();
+
+                        // Point
+                        ctx.fillStyle = pos.color;
+                        ctx.beginPath();
+                        ctx.arc(pos.x, pos.y, pulse, 0, Math.PI * 2);
+                        ctx.fill();
+                    });
+
+                    // Draw floating particles
+                    for (let i = 0; i < 30; i++) {
+                        const particleAngle = time * 0.3 + i * 0.5;
+                        const particleRadius = radius * (0.5 + Math.sin(time + i) * 0.3);
+                        const px = cx + Math.cos(particleAngle) * particleRadius;
+                        const py = cy + Math.sin(particleAngle) * particleRadius;
+                        const alpha = 0.1 + Math.sin(time * 2 + i) * 0.1;
+
+                        ctx.fillStyle = `rgba(212, 175, 55, ${alpha})`;
+                        ctx.beginPath();
+                        ctx.arc(px, py, 1.5, 0, Math.PI * 2);
+                        ctx.fill();
+                    }
+
+                    requestAnimationFrame(drawHero);
                 }
-                
-                requestAnimationFrame(drawHero);
+                drawHero(0);
             }
-            drawHero(0);
         }
-        
+
         // ==================== FANO CANVAS ====================
         const fanoCanvas = document.getElementById('fano-canvas');
-        if (fanoCanvas) {
+        if (fanoCanvas && !prefersReducedMotion.matches && typeof fanoCanvas.getContext === 'function') {
             const ctx = fanoCanvas.getContext('2d');
-            
-            function resizeFanoCanvas() {
-                const container = fanoCanvas.parentElement;
-                fanoCanvas.width = container.clientWidth;
-                fanoCanvas.height = container.clientHeight;
-            }
-            resizeFanoCanvas();
-            window.addEventListener('resize', resizeFanoCanvas);
-            
-            const colonyColors = {
-                spark: '#FFB800',
-                forge: '#FF6B35',
-                flow: '#00D4AA',
-                nexus: '#9B7EDE',
-                beacon: '#4ECDC4',
-                grove: '#7EDE9B',
-                crystal: '#FF00FF'
-            };
-            
-            const colonyNames = ['spark', 'forge', 'flow', 'nexus', 'beacon', 'grove', 'crystal'];
-            
-            // Fano lines
-            const fanoLines = [
-                [0, 1, 3],
-                [1, 2, 4],
-                [2, 3, 5],
-                [3, 4, 6],
-                [4, 5, 0],
-                [5, 6, 1],
-                [6, 0, 2]
-            ];
-            
-            let activeColony = null;
-            let fanoTime = 0;
-            
-            // Listen for colony hovers
-            document.querySelectorAll('.fano-colony').forEach(el => {
-                el.addEventListener('mouseenter', () => {
-                    activeColony = el.dataset.colony;
-                    el.classList.add('active');
+            if (ctx) {
+                function resizeFanoCanvas() {
+                    const container = fanoCanvas.parentElement;
+                    fanoCanvas.width = Math.max(1, container ? container.clientWidth : 0);
+                    fanoCanvas.height = Math.max(1, container ? container.clientHeight : 0);
+                }
+                resizeFanoCanvas();
+                window.addEventListener('resize', resizeFanoCanvas);
+
+                const colonyColors = {
+                    spark: '#FFB800',
+                    forge: '#FF6B35',
+                    flow: '#00D4AA',
+                    nexus: '#9B7EDE',
+                    beacon: '#4ECDC4',
+                    grove: '#7EDE9B',
+                    crystal: '#FF00FF'
+                };
+
+                const colonyNames = ['spark', 'forge', 'flow', 'nexus', 'beacon', 'grove', 'crystal'];
+
+                // Fano lines
+                const fanoLines = [
+                    [0, 1, 3],
+                    [1, 2, 4],
+                    [2, 3, 5],
+                    [3, 4, 6],
+                    [4, 5, 0],
+                    [5, 6, 1],
+                    [6, 0, 2]
+                ];
+
+                let activeColony = null;
+                let fanoTime = 0;
+
+                // Listen for colony hovers
+                document.querySelectorAll('.fano-colony').forEach(el => {
+                    el.addEventListener('mouseenter', () => {
+                        const key = el.dataset.colony;
+                        activeColony = Object.prototype.hasOwnProperty.call(colonyColors, key) ? key : null;
+                        el.classList.add('active');
+                    });
+                    el.addEventListener('mouseleave', () => {
+                        activeColony = null;
+                        el.classList.remove('active');
+                    });
                 });
-                el.addEventListener('mouseleave', () => {
-                    activeColony = null;
-                    el.classList.remove('active');
-                });
-            });
-            
-            function drawFano(t) {
-                fanoTime = t * 0.001;
-                ctx.fillStyle = 'rgba(10, 10, 15, 0.3)';
-                ctx.fillRect(0, 0, fanoCanvas.width, fanoCanvas.height);
-                
-                const cx = fanoCanvas.width / 2;
-                const cy = fanoCanvas.height / 2;
-                const radius = Math.min(fanoCanvas.width, fanoCanvas.height) * 0.35;
-                
-                // Calculate positions
-                const positions = colonyNames.map((name, i) => {
-                    const angle = (i / 7) * Math.PI * 2 - Math.PI / 2;
-                    return {
-                        name,
-                        x: cx + Math.cos(angle) * radius,
-                        y: cy + Math.sin(angle) * radius,
-                        color: colonyColors[name]
-                    };
-                });
-                
-                // Find lines involving active colony
-                const activeLines = activeColony ? fanoLines.filter(line => 
-                    line.includes(colonyNames.indexOf(activeColony))
-                ) : [];
-                
-                // Draw all Fano lines
-                fanoLines.forEach((line, lineIndex) => {
-                    const isActive = activeLines.includes(line);
-                    
+
+                function drawFano(t) {
+                    fanoTime = t * 0.001;
+                    ctx.fillStyle = 'rgba(10, 10, 15, 0.3)';
+                    ctx.fillRect(0, 0, fanoCanvas.width, fanoCanvas.height);
+
+                    const cx = fanoCanvas.width / 2;
+                    const cy = fanoCanvas.height / 2;
+                    const radius = Math.max(1, Math.min(fanoCanvas.width, fanoCanvas.height) * 0.35);
+
+                    // Calculate positions
+                    const positions = colonyNames.map((name, i) => {
+                        const angle = (i / 7) * Math.PI * 2 - Math.PI / 2;
+                        return {
+                            name,
+                            x: cx + Math.cos(angle) * radius,
+                            y: cy + Math.sin(angle) * radius,
+                            color: colonyColors[name]
+                        };
+                    });
+
+                    // Find lines involving active colony
+                    const activeColor = activeColony && Object.prototype.hasOwnProperty.call(colonyColors, activeColony)
+                        ? colonyColors[activeColony]
+                        : null;
+                    const activeLines = activeColor ? fanoLines.filter(line =>
+                        line.includes(colonyNames.indexOf(activeColony))
+                    ) : [];
+
+                    // Draw all Fano lines
+                    fanoLines.forEach((line) => {
+                        const isActive = activeLines.includes(line);
+
+                        ctx.beginPath();
+                        ctx.moveTo(positions[line[0]].x, positions[line[0]].y);
+                        ctx.lineTo(positions[line[1]].x, positions[line[1]].y);
+                        ctx.lineTo(positions[line[2]].x, positions[line[2]].y);
+                        ctx.closePath();
+
+                        if (isActive && activeColor) {
+                            ctx.strokeStyle = activeColor + '80';
+                            ctx.lineWidth = 2;
+                            ctx.fillStyle = activeColor + '10';
+                            ctx.fill();
+                        } else {
+                            ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
+                            ctx.lineWidth = 1;
+                        }
+                        ctx.stroke();
+                    });
+
+                    // Draw inscribed circle
                     ctx.beginPath();
-                    ctx.moveTo(positions[line[0]].x, positions[line[0]].y);
-                    ctx.lineTo(positions[line[1]].x, positions[line[1]].y);
-                    ctx.lineTo(positions[line[2]].x, positions[line[2]].y);
-                    ctx.closePath();
-                    
-                    if (isActive) {
-                        ctx.strokeStyle = colonyColors[activeColony] + '80';
-                        ctx.lineWidth = 2;
-                        ctx.fillStyle = colonyColors[activeColony] + '10';
-                        ctx.fill();
-                    } else {
-                        ctx.strokeStyle = 'rgba(255, 255, 255, 0.1)';
-                        ctx.lineWidth = 1;
-                    }
+                    ctx.arc(cx, cy, Math.max(1, radius * 0.4), 0, Math.PI * 2);
+                    ctx.strokeStyle = 'rgba(212, 175, 55, 0.2)';
+                    ctx.lineWidth = 1;
                     ctx.stroke();
-                });
-                
-                // Draw inscribed circle
-                ctx.beginPath();
-                ctx.arc(cx, cy, radius * 0.4, 0, Math.PI * 2);
-                ctx.strokeStyle = 'rgba(212, 175, 55, 0.2)';
-                ctx.lineWidth = 1;
-                ctx.stroke();
-                
-                // Draw colony points
-                positions.forEach((pos, i) => {
-                    const isActive = pos.name === activeColony;
-                    const isOnActiveLine = activeLines.some(line => line.includes(i));
-                    const pulse = isActive ? 12 : (isOnActiveLine ? 8 : 6);
-                    
-                    // Glow
-                    const glowSize = isActive ? pulse * 3 : pulse * 2;
-                    const glow = ctx.createRadialGradient(pos.x, pos.y, 0, pos.x, pos.y, glowSize);
-                    glow.addColorStop(0, pos.color + (isActive ? '80' : '40'));
-                    glow.addColorStop(1, pos.color + '00');
-                    ctx.fillStyle = glow;
-                    ctx.beginPath();
-                    ctx.arc(pos.x, pos.y, glowSize, 0, Math.PI * 2);
-                    ctx.fill();
-                    
-                    // Point
-                    ctx.fillStyle = pos.color;
-                    ctx.beginPath();
-                    ctx.arc(pos.x, pos.y, pulse, 0, Math.PI * 2);
-                    ctx.fill();
-                    
-                    // Label
-                    ctx.fillStyle = isActive || isOnActiveLine ? pos.color : 'rgba(255, 255, 255, 0.5)';
-                    ctx.font = `${isActive ? '600' : '400'} 11px "Space Mono", monospace`;
-                    ctx.textAlign = 'center';
-                    ctx.textBaseline = 'middle';
-                    const labelRadius = radius + 25;
-                    const labelAngle = (i / 7) * Math.PI * 2 - Math.PI / 2;
-                    const labelX = cx + Math.cos(labelAngle) * labelRadius;
-                    const labelY = cy + Math.sin(labelAngle) * labelRadius;
-                    ctx.fillText(pos.name.toUpperCase(), labelX, labelY);
-                });
-                
-                requestAnimationFrame(drawFano);
+
+                    // Draw colony points
+                    positions.forEach((pos, i) => {
+                        const isActive = pos.name === activeColony;
+                        const isOnActiveLine = activeLines.some(line => line.includes(i));
+                        const pulse = isActive ? 12 : (isOnActiveLine ? 8 : 6);
+
+                        // Glow
+                        const glowSize = Math.max(1, isActive ? pulse * 3 : pulse * 2);
+                        const glow = ctx.createRadialGradient(pos.x, pos.y, 0, pos.x, pos.y, glowSize);
+                        glow.addColorStop(0, pos.color + (isActive ? '80' : '40'));
+                        glow.addColorStop(1, pos.color + '00');
+                        ctx.fillStyle = glow;
+                        ctx.beginPath();
+                        ctx.arc(pos.x, pos.y, glowSize, 0, Math.PI * 2);
+                        ctx.fill();
+
+                        // Point
+                        ctx.fillStyle = pos.color;
+                        ctx.beginPath();
+                        ctx.arc(pos.x, pos.y, pulse, 0, Math.PI * 2);
+                        ctx.fill();
+
+                        // Label
+                        ctx.fillStyle = isActive || isOnActiveLine ? pos.color : 'rgba(255, 255, 255, 0.5)';
+                        ctx.font = `${isActive ? '600' : '400'} 11px "Space Mono", monospace`;
+                        ctx.textAlign = 'center';
+                        ctx.textBaseline = 'middle';
+                        const labelRadius = radius + 25;
+                        const labelAngle = (i / 7) * Math.PI * 2 - Math.PI / 2;
+                        const labelX = cx + Math.cos(labelAngle) * labelRadius;
+                        const labelY = cy + Math.sin(labelAngle) * labelRadius;
+                        ctx.fillText(pos.name.toUpperCase(), labelX, labelY);
+                    });
+
+                    requestAnimationFrame(drawFano);
+                }
+                drawFano(0);
             }
-            drawFano(0);
         }
-        
+
         // ==================== TOAST ====================
         const toast = document.querySelector('.toast');
         let toastTimeout;
-        
+
         function showToast(message, duration = 3000) {
+            if (!toast) return;
             toast.textContent = message;
             toast.classList.add('show');
             clearTimeout(toastTimeout);
@@ -3815,24 +3840,26 @@
         const sections = document.querySelectorAll('section[id]');
         
         // Update active nav dot on scroll
-        const navObserver = new IntersectionObserver((entries) => {
-            entries.forEach(entry => {
-                if (entry.isIntersecting) {
-                    navDots.forEach(dot => {
-                        dot.classList.toggle('active', dot.dataset.section === entry.target.id);
-                    });
-                }
-            });
-        }, { threshold: 0.3, rootMargin: '-20% 0px -20% 0px' });
-        
-        sections.forEach(section => navObserver.observe(section));
-        
+        if (typeof IntersectionObserver === 'function') {
+            const navObserver = new IntersectionObserver((entries) => {
+                entries.forEach(entry => {
+                    if (entry.isIntersecting) {
+                        navDots.forEach(dot => {
+                            dot.classList.toggle('active', dot.dataset.section === entry.target.id);
+                        });
+                    }
+                });
+            }, { threshold: 0.3, rootMargin: '-20% 0px -20% 0px' });
+
+            sections.forEach(section => navObserver.observe(section));
+        }
+
         // Click/keyboard navigation
         navDots.forEach(dot => {
             const navigate = () => {
                 const section = document.getElementById(dot.dataset.section);
                 if (section) {
-                    section.scrollIntoView({ behavior: 'smooth' });
+                    section.scrollIntoView({ behavior: prefersReducedMotion.matches ? 'auto' : 'smooth' });
                 }
             };
             dot.addEventListener('click', navigate);
@@ -3843,51 +3870,55 @@
                 }
             });
         });
-        
+
         // ==================== SCROLL TO TOP ====================
         const scrollTopBtn = document.getElementById('scroll-top');
-        
-        window.addEventListener('scroll', () => {
-            if (window.pageYOffset > 500) {
-                scrollTopBtn.classList.add('visible');
-            } else {
-                scrollTopBtn.classList.remove('visible');
-            }
-        });
-        
-        scrollTopBtn.addEventListener('click', () => {
-            scrollTopBtn.style.transform = 'translateY(-100px) scale(0.5)';
-            setTimeout(() => {
-                window.scrollTo({ top: 0, behavior: 'smooth' });
+
+        if (scrollTopBtn) {
+            window.addEventListener('scroll', () => {
+                if (window.pageYOffset > 500) {
+                    scrollTopBtn.classList.add('visible');
+                } else {
+                    scrollTopBtn.classList.remove('visible');
+                }
+            }, { passive: true });
+
+            scrollTopBtn.addEventListener('click', () => {
+                scrollTopBtn.style.transform = 'translateY(-100px) scale(0.5)';
                 setTimeout(() => {
-                    scrollTopBtn.style.transform = '';
-                }, 300);
-            }, 200);
-        });
-        
+                    window.scrollTo({ top: 0, behavior: prefersReducedMotion.matches ? 'auto' : 'smooth' });
+                    setTimeout(() => {
+                        scrollTopBtn.style.transform = '';
+                    }, 300);
+                }, 200);
+            });
+        }
+
         // ==================== CARD TILT EFFECT ====================
-        if (window.matchMedia('(hover: hover)').matches) {
+        if (hasHoverPointer && !prefersReducedMotion.matches) {
             document.querySelectorAll('.discipline-card').forEach(card => {
                 card.addEventListener('mousemove', (e) => {
                     const rect = card.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) return;
                     const x = e.clientX - rect.left;
                     const y = e.clientY - rect.top;
                     const centerX = rect.width / 2;
                     const centerY = rect.height / 2;
                     const rotateX = (y - centerY) / 25;
                     const rotateY = (centerX - x) / 25;
-                    
+
                     card.style.transform = `perspective(1000px) rotateX(${rotateX}deg) rotateY(${rotateY}deg) translateX(8px) translateY(-4px)`;
                 });
-                
+
                 card.addEventListener('mouseleave', () => {
                     card.style.transform = '';
                 });
             });
         }
-        
+
         // ==================== SPARKLE EFFECT ====================
         function createSparkle(x, y, container) {
+            if (!container) return;
             const sparkle = document.createElement('div');
             sparkle.className = 'sparkle';
             sparkle.style.left = x + 'px';
@@ -3895,21 +3926,24 @@
             container.appendChild(sparkle);
             setTimeout(() => sparkle.remove(), 600);
         }
-        
+
         // Add sparkles on card hover
-        document.querySelectorAll('.discipline-card').forEach(card => {
-            card.addEventListener('mouseenter', (e) => {
-                const rect = card.getBoundingClientRect();
-                for (let i = 0; i < 5; i++) {
-                    setTimeout(() => {
-                        const x = Math.random() * rect.width;
-                        const y = Math.random() * rect.height;
-                        createSparkle(x, y, card);
-                    }, i * 50);
-                }
+        if (!prefersReducedMotion.matches) {
+            document.querySelectorAll('.discipline-card').forEach(card => {
+                card.addEventListener('mouseenter', () => {
+                    const rect = card.getBoundingClientRect();
+                    if (rect.width <= 0 || rect.height <= 0) return;
+                    for (let i = 0; i < 5; i++) {
+                        setTimeout(() => {
+                            const x = Math.random() * rect.width;
+                            const y = Math.random() * rect.height;
+                            createSparkle(x, y, card);
+                        }, i * 50);
+                    }
+                });
             });
-        });
-        
+        }
+
         // ==================== WORKFLOW STEP HOVER SOUND (Visual) ====================
         document.querySelectorAll('.workflow-step').forEach(step => {
             step.addEventListener('mouseenter', () => {
@@ -3919,39 +3953,46 @@
                 step.style.transform = '';
             });
         });
-        
+
         // ==================== AUTOMATION RING COUNTER ====================
-        const counterObserver = new IntersectionObserver((entries) => {
-            entries.forEach(entry => {
-                if (entry.isIntersecting) {
-                    const percent = entry.target.querySelector('.automation-percent');
-                    if (percent && !percent.dataset.animated) {
-                        percent.dataset.animated = 'true';
-                        const target = parseInt(percent.textContent);
-                        let current = 0;
-                        const duration = 1500;
-                        const startTime = performance.now();
-                        
-                        function updateCounter(currentTime) {
-                            const elapsed = currentTime - startTime;
-                            const progress = Math.min(elapsed / duration, 1);
-                            // Ease out cubic
-                            const easeProgress = 1 - Math.pow(1 - progress, 3);
-                            current = Math.round(easeProgress * target);
-                            percent.textContent = current + '%';
-                            
-                            if (progress < 1) {
-                                requestAnimationFrame(updateCounter);
+        if (typeof IntersectionObserver === 'function') {
+            const counterObserver = new IntersectionObserver((entries) => {
+                entries.forEach(entry => {
+                    if (entry.isIntersecting) {
+                        const percent = entry.target.querySelector('.automation-percent');
+                        if (percent && !percent.dataset.animated) {
+                            percent.dataset.animated = 'true';
+                            const target = Number.parseInt(percent.textContent, 10);
+                            if (!Number.isFinite(target)) return;
+                            if (prefersReducedMotion.matches) {
+                                percent.textContent = target + '%';
+                                return;
                             }
+                            let current = 0;
+                            const duration = 1500;
+                            const startTime = performance.now();
+
+                            function updateCounter(currentTime) {
+                                const elapsed = Math.max(0, currentTime - startTime);
+                                const progress = Math.min(elapsed / duration, 1);
+                                // Ease out cubic
+                                const easeProgress = 1 - Math.pow(1 - progress, 3);
+                                current = Math.round(easeProgress * target);
+                                percent.textContent = current + '%';
+
+                                if (progress < 1) {
+                                    requestAnimationFrame(updateCounter);
+                                }
+                            }
+                            requestAnimationFrame(updateCounter);
                         }
-                        requestAnimationFrame(updateCounter);
                     }
-                }
-            });
-        }, { threshold: 0.5 });
-        
-        document.querySelectorAll('.automation-card').forEach(card => counterObserver.observe(card));
-        
+                });
+            }, { threshold: 0.5 });
+
+            document.querySelectorAll('.automation-card').forEach(card => counterObserver.observe(card));
+        }
+
         // ==================== KEYBOARD NAVIGATION ====================
         document.addEventListener('keydown', (e) => {
             // Arrow keys for section navigation
@@ -3960,7 +4001,7 @@
                 const activeIndex = [...navDots].findIndex(dot => dot.classList.contains('active'));
                 if (activeIndex < navDots.length - 1) {
                     const nextSection = document.getElementById(navDots[activeIndex + 1].dataset.section);
-                    nextSection?.scrollIntoView({ behavior: 'smooth' });
+                    nextSection?.scrollIntoView({ behavior: prefersReducedMotion.matches ? 'auto' : 'smooth' });
                 }
             }
             if (e.key === 'ArrowUp' && e.altKey) {
@@ -3968,55 +4009,52 @@
                 const activeIndex = [...navDots].findIndex(dot => dot.classList.contains('active'));
                 if (activeIndex > 0) {
                     const prevSection = document.getElementById(navDots[activeIndex - 1].dataset.section);
-                    prevSection?.scrollIntoView({ behavior: 'smooth' });
+                    prevSection?.scrollIntoView({ behavior: prefersReducedMotion.matches ? 'auto' : 'smooth' });
                 }
             }
         });
-        
+
         // ==================== PARALLAX ON SCROLL ====================
-        let ticking = false;
-        window.addEventListener('scroll', () => {
-            if (!ticking) {
-                requestAnimationFrame(() => {
-                    const scrollY = window.pageYOffset;
-                    
-                    // Hero kanji parallax
-                    const kanji = document.querySelector('.hero-kanji');
-                    if (kanji && scrollY < window.innerHeight) {
-                        const opacity = Math.max(0, 1 - scrollY / 500);
-                        const translateY = scrollY * 0.3;
-                        kanji.style.opacity = opacity;
-                        kanji.style.transform = `translateY(${translateY}px)`;
-                    }
-                    
-                    ticking = false;
-                });
-                ticking = true;
-            }
-        });
-        
-        // ==================== PREFERS REDUCED MOTION CHECK ====================
-        const prefersReducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
-        if (prefersReducedMotion.matches) {
-            // Disable canvas animations
-            document.querySelectorAll('canvas').forEach(c => c.style.display = 'none');
+        if (!prefersReducedMotion.matches) {
+            let ticking = false;
+            window.addEventListener('scroll', () => {
+                if (!ticking) {
+                    requestAnimationFrame(() => {
+                        const scrollY = Math.max(0, window.pageYOffset || 0);
+
+                        // Hero kanji parallax
+                        const kanji = document.querySelector('.hero-kanji');
+                        if (kanji && scrollY < window.innerHeight) {
+                            const opacity = Math.max(0, 1 - scrollY / 500);
+                            const translateY = scrollY * 0.3;
+                            kanji.style.opacity = String(opacity);
+                            kanji.style.transform = `translateY(${translateY}px)`;
+                        }
+
+                        ticking = false;
+                    });
+                    ticking = true;
+                }
+            }, { passive: true });
         }
-        
+
         // ==================== AMBIENT PARTICLES ====================
         if (!prefersReducedMotion.matches) {
             const ambientContainer = document.getElementById('ambient-particles');
-            const colonyColorsArray = ['#FFB800', '#FF6B35', '#00D4AA', '#9B7EDE', '#4ECDC4', '#7EDE9B', '#FF00FF'];
-            
-            for (let i = 0; i < 20; i++) {
-                const particle = document.createElement('div');
-                particle.className = 'ambient-particle';
-                particle.style.left = Math.random() * 100 + '%';
-                particle.style.animationDelay = -Math.random() * 25 + 's';
-                particle.style.animationDuration = 20 + Math.random() * 15 + 's';
-                particle.style.background = colonyColorsArray[Math.floor(Math.random() * colonyColorsArray.length)];
-                particle.style.width = 2 + Math.random() * 3 + 'px';
-                particle.style.height = particle.style.width;
-                ambientContainer.appendChild(particle);
+            if (ambientContainer) {
+                const colonyColorsArray = ['#FFB800', '#FF6B35', '#00D4AA', '#9B7EDE', '#4ECDC4', '#7EDE9B', '#FF00FF'];
+
+                for (let i = 0; i < 20; i++) {
+                    const particle = document.createElement('div');
+                    particle.className = 'ambient-particle';
+                    particle.style.left = Math.random() * 100 + '%';
+                    particle.style.animationDelay = -Math.random() * 25 + 's';
+                    particle.style.animationDuration = 20 + Math.random() * 15 + 's';
+                    particle.style.background = colonyColorsArray[Math.floor(Math.random() * colonyColorsArray.length)];
+                    particle.style.width = 2 + Math.random() * 3 + 'px';
+                    particle.style.height = particle.style.width;
+                    ambientContainer.appendChild(particle);
+                }
             }
         }
         

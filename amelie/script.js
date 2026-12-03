@@ -23,9 +23,25 @@ document.addEventListener('DOMContentLoaded', async () => {
 async function loadGalleryData() {
     try {
         const response = await fetch('./data/gallery.json');
-        galleryData = await response.json();
-        console.log('🎬 Loaded gallery:', galleryData.meta.name);
-        console.log(`   ${galleryData.products.length} products curated for ${galleryData.meta.recipient}`);
+        if (!response || !response.ok) {
+            throw new Error(`HTTP ${response ? response.status : 'unknown'}`);
+        }
+        const parsed = await response.json();
+        const safeMeta = parsed && typeof parsed.meta === 'object' && parsed.meta !== null ? parsed.meta : {};
+        const safeProducts = Array.isArray(parsed && parsed.products) ? parsed.products : [];
+        const safeFormulas = Array.isArray(parsed && parsed.outfit_formulas) ? parsed.outfit_formulas : [];
+        const safeCategories = Array.isArray(parsed && parsed.categories) ? parsed.categories : undefined;
+        galleryData = {
+            ...(parsed && typeof parsed === 'object' ? parsed : {}),
+            meta: safeMeta,
+            products: safeProducts,
+            outfit_formulas: safeFormulas,
+        };
+        if (safeCategories === undefined) {
+            delete galleryData.categories;
+        }
+        console.log('🎬 Loaded gallery:', galleryData.meta.name || 'Amélie');
+        console.log(`   ${galleryData.products.length} products curated for ${galleryData.meta.recipient || 'gallery'}`);
     } catch (error) {
         console.error('Failed to load gallery data:', error);
         galleryData = { products: [], outfit_formulas: [], meta: {} };
@@ -37,6 +53,7 @@ function initializeGallery() {
     renderProducts();
     renderOutfitFormulas();
     renderLikedItems();
+    initializeCardDelegation();
     updateFooterStats();
 }
 
@@ -57,7 +74,7 @@ function escapeHtml(value) {
 // anything else (javascript:, data:, protocol-relative, garbage) is null
 // so no link/href is emitted at all — never an empty <a href="">.
 function safeProductUrl(raw) {
-    if (!raw) return null;
+    if (typeof raw !== 'string' || !raw.trim()) return null;
     let parsed;
     try {
         parsed = new URL(raw);
@@ -67,6 +84,62 @@ function safeProductUrl(raw) {
     return (parsed.protocol === 'http:' || parsed.protocol === 'https:')
         ? parsed.href
         : null;
+}
+
+// Reject path traversal, protocols, absolute paths, quotes/angle brackets, and control chars.
+function safeLocalImagePath(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('/') || trimmed.startsWith('\\') || trimmed.includes(':')) return '';
+    if (/[<>"'`\x00-\x1f]/.test(trimmed)) return '';
+    const segments = trimmed.split(/[\\/]/);
+    if (segments.some(seg => !seg || seg === '.' || seg === '..')) return '';
+    return `./images/${trimmed}`;
+}
+
+function findGridByCategory(category) {
+    const grids = document.querySelectorAll('.products-grid[data-category]');
+    for (const grid of grids) {
+        if (grid.dataset && grid.dataset.category === category) return grid;
+    }
+    if (typeof category === 'string' && /^[A-Za-z0-9_-]+$/.test(category)) {
+        return document.querySelector(`.products-grid[data-category="${category}"]`);
+    }
+    return null;
+}
+
+function findCardsByProductId(productId) {
+    return Array.from(document.querySelectorAll('.product-card[data-product-id]'))
+        .filter(card => card.dataset && card.dataset.productId === productId);
+}
+
+let cardDelegationBound = false;
+function initializeCardDelegation() {
+    if (cardDelegationBound) return;
+    cardDelegationBound = true;
+    document.addEventListener('click', (e) => {
+        const target = e && e.target && typeof e.target.closest === 'function' ? e.target : null;
+        if (!target) return;
+        const link = target.closest('.product-link');
+        if (link) {
+            e.stopPropagation();
+            return;
+        }
+        const heartBtn = target.closest('.heart-btn');
+        if (heartBtn) {
+            e.stopPropagation();
+            const card = heartBtn.closest('.product-card');
+            if (card && card.dataset && card.dataset.productId) {
+                toggleHeart(card.dataset.productId);
+            }
+            return;
+        }
+        const card = target.closest('.product-card');
+        if (card && card.dataset && card.dataset.productId) {
+            openProductModal(card.dataset.productId);
+        }
+    });
 }
 
 // === Product Rendering ===
@@ -103,10 +176,10 @@ function galleryCategories() {
 }
 
 function renderProducts() {
-    const products = (galleryData && galleryData.products) || [];
+    const products = (galleryData && Array.isArray(galleryData.products)) ? galleryData.products : [];
 
     galleryCategories().forEach(category => {
-        const grid = document.querySelector(`.products-grid[data-category="${category}"]`);
+        const grid = findGridByCategory(category);
         if (!grid) return;
 
         const inCategory = products.filter(p => p.category === category);
@@ -127,37 +200,33 @@ function renderProducts() {
 }
 
 function createProductCard(product) {
-    const isCenterpiece = product.is_centerpiece;
-    const isLiked = getLikedStatus(product.id) || product.liked;
+    const isCenterpiece = Boolean(product.is_centerpiece);
+    const isLiked = getLikedStatus(product.id) || Boolean(product.liked);
     const safeId = escapeHtml(product.id);
-    const imagePath = product.local_image
-        ? `./images/${escapeHtml(product.local_image)}`
-        : '';
+    const imagePath = safeLocalImagePath(product.local_image);
 
     const badgeHTML = product.badge
         ? `<span class="product-badge ${isLiked ? 'liked' : ''} ${isCenterpiece ? 'centerpiece-badge' : ''}">${escapeHtml(product.badge)}</span>`
         : '';
 
-    const heartHTML = `<button class="heart-btn ${isLiked ? 'active' : ''}"
-        onclick="event.stopPropagation(); toggleHeart('${safeId}')"
+    const heartHTML = `<button type="button" class="heart-btn ${isLiked ? 'active' : ''}"
         aria-label="${isLiked ? 'Remove from favorites' : 'Add to favorites'}">
         <span class="heart-icon">${isLiked ? '❤️' : '🤍'}</span>
     </button>`;
 
     const imageHTML = imagePath
-        ? `<img class="product-image" src="${imagePath}" alt="${escapeHtml(product.name)}" loading="lazy">`
+        ? `<img class="product-image" src="${escapeHtml(imagePath)}" alt="${escapeHtml(product.name)}" loading="lazy">`
         : `<div class="product-image placeholder-image">${getPlaceholderEmoji(product.category)}</div>`;
 
     // Direct link to product - clickable! Only for http:/https: URLs.
     const safeUrl = safeProductUrl(product.product_url);
     const productLink = safeUrl
-        ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" class="product-link" onclick="event.stopPropagation()">Voir →</a>`
+        ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="product-link">Voir →</a>`
         : '';
 
     return `
         <article class="product-card ${isCenterpiece ? 'centerpiece' : ''} ${isLiked ? 'is-liked' : ''} reveal"
-                 data-product-id="${safeId}"
-                 onclick="openProductModal('${safeId}')">
+                 data-product-id="${safeId}">
             <div class="product-image-container">
                 ${imageHTML}
                 ${badgeHTML}
@@ -183,21 +252,22 @@ function getPlaceholderEmoji(category) {
         'lartisanat-japonais': '🇯🇵',
         'les-accessoires': '✨'
     };
-    return emojiMap[category] || '🎨';
+    return Object.prototype.hasOwnProperty.call(emojiMap, category) ? emojiMap[category] : '🎨';
 }
 
 // === Outfit Formulas ===
 function renderOutfitFormulas() {
     const grid = document.querySelector('.formulas-grid');
-    if (!grid || !galleryData.outfit_formulas) return;
-    
+    if (!grid || !galleryData || !Array.isArray(galleryData.outfit_formulas)) return;
+    const products = Array.isArray(galleryData.products) ? galleryData.products : [];
+
     grid.innerHTML = galleryData.outfit_formulas.map(formula => `
         <article class="formula-card reveal">
             <h3 class="formula-name">${escapeHtml(formula.name)}</h3>
             <p class="formula-description">${escapeHtml(formula.description)}</p>
             <div class="formula-items">
-                ${formula.products.map(productId => {
-                    const product = galleryData.products.find(p => p.id === productId);
+                ${(Array.isArray(formula.products) ? formula.products : []).map(productId => {
+                    const product = products.find(p => p.id === productId);
                     return product
                         ? `<span class="formula-item">${escapeHtml(product.name)}</span>`
                         : '';
@@ -212,7 +282,7 @@ function renderOutfitFormulas() {
 function renderLikedItems() {
     const grid = document.querySelector('.liked-grid');
     const section = document.querySelector('.liked-section');
-    if (!grid || !section) return;
+    if (!grid || !section || !galleryData || !Array.isArray(galleryData.products)) return;
 
     const likedIds = getLikedItems();
     const likedProducts = galleryData.products.filter(p =>
@@ -222,6 +292,7 @@ function renderLikedItems() {
     if (likedProducts.length === 0) {
         // Hide the section if no liked items
         section.style.display = 'none';
+        grid.innerHTML = '';
         return;
     }
 
@@ -286,11 +357,12 @@ function initializeNavigation() {
 // === Modal ===
 function initializeModal() {
     const modal = document.getElementById('product-modal');
+    if (!modal) return;
     const backdrop = modal.querySelector('.modal-backdrop');
     const closeBtn = modal.querySelector('.modal-close');
 
-    backdrop.addEventListener('click', closeModal);
-    closeBtn.addEventListener('click', closeModal);
+    if (backdrop) backdrop.addEventListener('click', closeModal);
+    if (closeBtn) closeBtn.addEventListener('click', closeModal);
 
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') closeModal();
@@ -306,47 +378,67 @@ function initializeModal() {
 }
 
 function navigateModal(direction) {
+    const products = (galleryData && Array.isArray(galleryData.products)) ? galleryData.products : [];
+    if (products.length === 0) return;
     const modal = document.getElementById('product-modal');
+    if (!modal || !modal.dataset) return;
     const currentId = modal.dataset.currentProductId;
     if (!currentId) return;
 
-    const currentIndex = galleryData.products.findIndex(p => p.id === currentId);
-    const newIndex = (currentIndex + direction + galleryData.products.length) % galleryData.products.length;
-    openProductModal(galleryData.products[newIndex].id);
+    const currentIndex = products.findIndex(p => p.id === currentId);
+    if (currentIndex < 0) return;
+    const step = Number.isFinite(direction) ? Math.trunc(direction) : 0;
+    const len = products.length;
+    const newIndex = ((currentIndex + step) % len + len) % len;
+    openProductModal(products[newIndex].id);
 }
 
 function openProductModal(productId) {
-    const product = galleryData.products.find(p => p.id === productId);
+    const products = (galleryData && Array.isArray(galleryData.products)) ? galleryData.products : [];
+    const product = products.find(p => p.id === productId);
     if (!product) return;
 
     const modal = document.getElementById('product-modal');
+    if (!modal) return;
 
     // Store current product ID for navigation
     modal.dataset.currentProductId = productId;
 
     // Populate modal
-    modal.querySelector('.modal-brand').textContent = product.brand;
-    modal.querySelector('.modal-title').textContent = product.name;
-    modal.querySelector('.modal-description').textContent = product.description;
-    modal.querySelector('.modal-price').textContent = product.price_display;
+    const setText = (sel, val) => {
+        const el = modal.querySelector(sel);
+        if (el) el.textContent = val ?? '';
+    };
+    setText('.modal-brand', product.brand);
+    setText('.modal-title', product.name);
+    setText('.modal-description', product.description);
+    setText('.modal-price', product.price_display);
     const modalLink = modal.querySelector('.modal-link');
     const safeUrl = safeProductUrl(product.product_url);
-    if (safeUrl) {
-        modalLink.href = safeUrl;
-    } else {
-        modalLink.removeAttribute('href');
+    if (modalLink) {
+        if (safeUrl) {
+            modalLink.href = safeUrl;
+            modalLink.hidden = false;
+        } else {
+            modalLink.href = '';
+            modalLink.removeAttribute('href');
+            modalLink.hidden = true;
+        }
     }
-    
+
     // Image
     const imgContainer = modal.querySelector('.modal-image');
-    if (product.local_image) {
-        imgContainer.src = `./images/${product.local_image}`;
-        imgContainer.alt = product.name;
-    } else {
-        imgContainer.src = '';
-        imgContainer.alt = '';
+    const safeImg = safeLocalImagePath(product.local_image);
+    if (imgContainer) {
+        if (safeImg) {
+            imgContainer.src = safeImg;
+            imgContainer.alt = product.name || '';
+        } else {
+            imgContainer.src = '';
+            imgContainer.alt = '';
+        }
     }
-    
+
     // Meta. 'Unknown' / 'N/A' rendered a fabricated VALUE for an absent field —
     // indistinguishable, on the page, from a maker actually named "Unknown".
     // An absent detail simply has no row. All 14 amelie products carry maker,
@@ -365,33 +457,43 @@ function openProductModal(productId) {
     setMeta('.modal-maker', 'Maker', product.maker);
     setMeta('.modal-material', 'Material', product.material);
     setMeta('.modal-size', 'Size Required', product.size_required);
-    
+
     // Badges
     const badgesContainer = modal.querySelector('.modal-badges');
-    let badgesHTML = '';
-    if (product.badge) {
-        badgesHTML += `<span class="product-badge">${escapeHtml(product.badge)}</span>`;
+    if (badgesContainer) {
+        let badgesHTML = '';
+        if (product.badge) {
+            badgesHTML += `<span class="product-badge">${escapeHtml(product.badge)}</span>`;
+        }
+        if (product.liked) {
+            badgesHTML += `<span class="product-badge liked">❤️ Jill's Pick</span>`;
+        }
+        badgesContainer.innerHTML = badgesHTML;
     }
-    if (product.liked) {
-        badgesHTML += `<span class="product-badge liked">❤️ Jill's Pick</span>`;
-    }
-    badgesContainer.innerHTML = badgesHTML;
-    
+
     // Show modal
     modal.classList.add('active');
-    document.body.style.overflow = 'hidden';
+    if (document.body && document.body.style) {
+        document.body.style.overflow = 'hidden';
+    }
 }
 
 function closeModal() {
     const modal = document.getElementById('product-modal');
-    modal.classList.remove('active');
-    document.body.style.overflow = '';
+    if (modal) modal.classList.remove('active');
+    if (document.body && document.body.style) {
+        document.body.style.overflow = '';
+    }
 }
 
 // === Scroll Reveal ===
 function initializeScrollReveal() {
     const revealElements = document.querySelectorAll('.reveal');
-    
+    if (typeof IntersectionObserver !== 'function') {
+        revealElements.forEach(el => el.classList.add('visible'));
+        return;
+    }
+
     const observer = new IntersectionObserver((entries) => {
         entries.forEach((entry, index) => {
             if (entry.isIntersecting) {
@@ -406,26 +508,35 @@ function initializeScrollReveal() {
         threshold: 0.1,
         rootMargin: '0px 0px -50px 0px'
     });
-    
+
     revealElements.forEach(el => observer.observe(el));
 }
 
 // === Parallax ===
 function initializeParallax() {
     const hero = document.querySelector('.hero');
-    
+    if (!hero) return;
+    if (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        return;
+    }
+    const heroContent = hero.querySelector('.hero-content');
+
     window.addEventListener('scroll', () => {
-        const scrolled = window.pageYOffset;
         const heroHeight = hero.offsetHeight;
-        
+        if (!Number.isFinite(heroHeight) || heroHeight <= 0) return;
+        const scrolled = Math.max(0, Number(window.pageYOffset) || 0);
+
         if (scrolled < heroHeight) {
-            const opacity = 1 - (scrolled / heroHeight) * 0.5;
+            const ratio = Math.min(1, scrolled / heroHeight);
+            const opacity = Math.max(0.5, Math.min(1, 1 - ratio * 0.5));
             const translateY = scrolled * 0.3;
-            
+
             hero.style.opacity = opacity;
-            hero.querySelector('.hero-content').style.transform = `translateY(${translateY}px)`;
+            if (heroContent && heroContent.style) {
+                heroContent.style.transform = `translateY(${translateY}px)`;
+            }
         }
-    });
+    }, { passive: true });
 }
 
 // === Hearts Wishlist System with localStorage ===
@@ -433,14 +544,19 @@ const LIKED_STORAGE_KEY = 'amelie-liked-products';
 
 function getLikedItems() {
     try {
-        return JSON.parse(localStorage.getItem(LIKED_STORAGE_KEY)) || [];
+        const parsed = JSON.parse(localStorage.getItem(LIKED_STORAGE_KEY));
+        return Array.isArray(parsed) ? parsed.filter(id => typeof id === 'string') : [];
     } catch {
         return [];
     }
 }
 
 function saveLikedItems(likedIds) {
-    localStorage.setItem(LIKED_STORAGE_KEY, JSON.stringify(likedIds));
+    try {
+        localStorage.setItem(LIKED_STORAGE_KEY, JSON.stringify(Array.isArray(likedIds) ? likedIds : []));
+    } catch {
+        // Ignore storage errors (private mode / quota exceeded).
+    }
 }
 
 function getLikedStatus(productId) {
@@ -448,7 +564,8 @@ function getLikedStatus(productId) {
 }
 
 function toggleHeart(productId) {
-    const product = galleryData.products.find(p => p.id === productId);
+    const products = (galleryData && Array.isArray(galleryData.products)) ? galleryData.products : [];
+    const product = products.find(p => p.id === productId);
     if (!product) return;
 
     const likedIds = getLikedItems();
@@ -465,27 +582,30 @@ function toggleHeart(productId) {
 
     saveLikedItems(likedIds);
 
-    // Update UI with animation
-    const card = document.querySelector(`[data-product-id="${productId}"]`);
-    if (card) {
+    // Update UI with animation across all matching cards (category + liked grids)
+    const matchingCards = findCardsByProductId(productId);
+    matchingCards.forEach((card, idx) => {
         const heartBtn = card.querySelector('.heart-btn');
         const heartIcon = card.querySelector('.heart-icon');
 
         if (isCurrentlyLiked) {
             card.classList.remove('is-liked');
-            heartBtn.classList.remove('active');
-            heartIcon.textContent = '🤍';
-            heartBtn.setAttribute('aria-label', 'Add to favorites');
+            if (heartBtn) {
+                heartBtn.classList.remove('active');
+                heartBtn.setAttribute('aria-label', 'Add to favorites');
+            }
+            if (heartIcon) heartIcon.textContent = '🤍';
         } else {
             card.classList.add('is-liked');
-            heartBtn.classList.add('active');
-            heartIcon.textContent = '❤️';
-            heartBtn.setAttribute('aria-label', 'Remove from favorites');
-
-            // Microdelight: Confetti burst animation
-            createHeartBurst(heartBtn);
+            if (heartBtn) {
+                heartBtn.classList.add('active');
+                heartBtn.setAttribute('aria-label', 'Remove from favorites');
+                // Microdelight: Confetti burst animation once
+                if (idx === 0) createHeartBurst(heartBtn);
+            }
+            if (heartIcon) heartIcon.textContent = '❤️';
         }
-    }
+    });
 
     // Re-render liked section
     renderLikedItems();
@@ -576,11 +696,13 @@ function initializeDoubleTapToHeart() {
 
     // Use event delegation on the gallery container
     document.addEventListener('touchend', (e) => {
-        const card = e.target.closest('.product-card');
+        const target = e && e.target && typeof e.target.closest === 'function' ? e.target : null;
+        const card = target ? target.closest('.product-card') : null;
         if (!card) return;
 
         const currentTime = Date.now();
-        const productId = card.dataset.productId;
+        const productId = card.dataset && card.dataset.productId;
+        if (!productId) return;
 
         // Check for double tap on the same card
         if (lastTapTarget === productId && currentTime - lastTapTime < DOUBLE_TAP_DELAY) {
@@ -605,7 +727,8 @@ function initializeDoubleTapToHeart() {
 
     // Prevent context menu on long press (mobile)
     document.addEventListener('contextmenu', (e) => {
-        if (e.target.closest('.product-card')) {
+        const target = e && e.target && typeof e.target.closest === 'function' ? e.target : null;
+        if (target && target.closest('.product-card')) {
             e.preventDefault();
         }
     });
@@ -619,7 +742,7 @@ function showDoubleTapHeart(card) {
     // Create the big heart overlay
     const heartOverlay = document.createElement('div');
     heartOverlay.className = 'double-tap-heart';
-    heartOverlay.innerHTML = '❤️';
+    heartOverlay.textContent = '❤️';
 
     imageContainer.appendChild(heartOverlay);
 
@@ -631,12 +754,14 @@ function showDoubleTapHeart(card) {
 function initializeTouchFeedback() {
     // Add active state on touch
     document.addEventListener('touchstart', (e) => {
-        const card = e.target.closest('.product-card');
+        const target = e && e.target && typeof e.target.closest === 'function' ? e.target : null;
+        if (!target) return;
+        const card = target.closest('.product-card');
         if (card) {
             card.classList.add('touch-active');
         }
 
-        const link = e.target.closest('.product-link, .nav-categories a');
+        const link = target.closest('.product-link, .nav-categories a');
         if (link) {
             link.classList.add('touch-active');
         }
@@ -672,11 +797,15 @@ function initializeModalSwipe() {
     if (!modal) return;
 
     modal.addEventListener('touchstart', (e) => {
-        touchStartX = e.changedTouches[0].screenX;
+        const touch = e && e.changedTouches && e.changedTouches[0];
+        if (!touch) return;
+        touchStartX = touch.screenX;
     }, { passive: true });
 
     modal.addEventListener('touchend', (e) => {
-        touchEndX = e.changedTouches[0].screenX;
+        const touch = e && e.changedTouches && e.changedTouches[0];
+        if (!touch) return;
+        touchEndX = touch.screenX;
         handleModalSwipe();
     }, { passive: true });
 }
@@ -685,22 +814,9 @@ function handleModalSwipe() {
     const swipeThreshold = 50;
     const diff = touchStartX - touchEndX;
 
-    if (Math.abs(diff) < swipeThreshold) return;
+    if (!Number.isFinite(diff) || Math.abs(diff) < swipeThreshold) return;
 
-    // Get current product index
-    const modal = document.getElementById('product-modal');
-    const currentId = modal.dataset.currentProductId;
-    const currentIndex = galleryData.products.findIndex(p => p.id === currentId);
-
-    if (diff > 0) {
-        // Swipe left - next product
-        const nextIndex = (currentIndex + 1) % galleryData.products.length;
-        openProductModal(galleryData.products[nextIndex].id);
-    } else {
-        // Swipe right - previous product
-        const prevIndex = (currentIndex - 1 + galleryData.products.length) % galleryData.products.length;
-        openProductModal(galleryData.products[prevIndex].id);
-    }
+    navigateModal(diff > 0 ? 1 : -1);
 }
 
 // === Console Art ===

@@ -6,6 +6,32 @@
 (function() {
     'use strict';
 
+    const prefersReducedMotion = () =>
+        typeof window.matchMedia === 'function' &&
+        window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    function isEditableTarget(target) {
+        if (!target) return false;
+        if (target.isContentEditable) return true;
+        const tag = typeof target.tagName === 'string' ? target.tagName.toUpperCase() : '';
+        return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+    }
+
+    function computeScrollProgress(scrollTop, scrollHeight, innerHeight) {
+        const docHeight = Number(scrollHeight) - Number(innerHeight);
+        if (!Number.isFinite(docHeight) || docHeight <= 0) return 0;
+        const top = Number(scrollTop);
+        if (!Number.isFinite(top) || top <= 0) return 0;
+        return Math.max(0, Math.min(100, (top / docHeight) * 100));
+    }
+
+    async function writeClipboardText(text) {
+        if (typeof navigator === 'undefined' || !navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+            throw new Error('Clipboard API unavailable');
+        }
+        await navigator.clipboard.writeText(String(text ?? ''));
+    }
+
     // =========================================================================
     // Reading Progress Bar
     // =========================================================================
@@ -18,12 +44,16 @@
         let ticking = false;
 
         function updateProgress() {
-            const scrollTop = window.scrollY;
-            const docHeight = document.documentElement.scrollHeight - window.innerHeight;
-            const progress = Math.min((scrollTop / docHeight) * 100, 100);
+            const scrollTop = window.scrollY || 0;
+            const docEl = document.documentElement;
+            const progress = computeScrollProgress(
+                scrollTop,
+                docEl ? docEl.scrollHeight : 0,
+                window.innerHeight || 0
+            );
 
             progressFill.style.width = progress + '%';
-            progressBar.setAttribute('aria-valuenow', Math.round(progress));
+            progressBar.setAttribute('aria-valuenow', String(Math.round(progress)));
 
             // Show progress bar after scrolling past hero
             if (scrollTop > 200) {
@@ -57,7 +87,7 @@
         const heroHeight = document.querySelector('.scene-hook')?.offsetHeight || 600;
 
         function updateNav() {
-            const scrollTop = window.scrollY;
+            const scrollTop = window.scrollY || 0;
 
             // Show/hide nav based on scroll position
             if (scrollTop > heroHeight - 100) {
@@ -72,13 +102,14 @@
                 const sectionTop = section.offsetTop - 100;
                 const sectionBottom = sectionTop + section.offsetHeight;
                 if (scrollTop >= sectionTop && scrollTop < sectionBottom) {
-                    currentSection = section.getAttribute('id');
+                    currentSection = section.getAttribute('id') || '';
                 }
             });
 
             navLinks.forEach(link => {
-                const href = link.getAttribute('href').replace('#', '');
-                if (href === currentSection) {
+                const rawHref = link.getAttribute('href') || '';
+                const href = rawHref.startsWith('#') ? rawHref.slice(1) : '';
+                if (href && href === currentSection) {
                     link.classList.add('active');
                 } else {
                     link.classList.remove('active');
@@ -98,11 +129,13 @@
         // Smooth scroll for nav links
         navLinks.forEach(link => {
             link.addEventListener('click', function(e) {
-                e.preventDefault();
-                const targetId = this.getAttribute('href').replace('#', '');
+                const rawHref = this.getAttribute('href') || '';
+                if (!rawHref.startsWith('#') || rawHref.length < 2) return;
+                const targetId = rawHref.slice(1);
                 const target = document.getElementById(targetId);
                 if (target) {
-                    target.scrollIntoView({ behavior: 'smooth' });
+                    e.preventDefault();
+                    target.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth' });
                 }
             });
         });
@@ -130,7 +163,7 @@
             if (!command) return;
 
             try {
-                await navigator.clipboard.writeText(command.textContent);
+                await writeClipboardText(command.textContent);
                 copyBtn.textContent = 'Copied!';
                 copyBtn.classList.add('copied');
 
@@ -167,8 +200,8 @@
             const label = box.querySelector('.arch-label');
             if (!label) return;
 
-            const labelText = label.textContent.trim();
-            if (tooltips[labelText]) {
+            const labelText = (label.textContent || '').trim();
+            if (Object.prototype.hasOwnProperty.call(tooltips, labelText)) {
                 box.setAttribute('data-tooltip', tooltips[labelText]);
                 box.setAttribute('tabindex', '0');
                 box.setAttribute('role', 'button');
@@ -266,8 +299,12 @@
         }
 
         // Start on scroll into view
+        if (typeof IntersectionObserver !== 'function') {
+            runTerminal();
+            return;
+        }
         const observer = new IntersectionObserver((entries) => {
-            if (entries[0].isIntersecting) {
+            if (entries[0] && entries[0].isIntersecting) {
                 setTimeout(runTerminal, 500);
                 observer.disconnect();
             }
@@ -287,27 +324,27 @@
         const centerX = 300;
         const centerY = 300;
         const nodes = document.querySelectorAll('.chaos-node');
+        const containerRect = svg.getBoundingClientRect();
 
         // Create connecting lines
-        nodes.forEach((node, i) => {
+        nodes.forEach((node) => {
             // Connect to center
             const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
-            line.setAttribute('x1', centerX);
-            line.setAttribute('y1', centerY);
-            
+            line.setAttribute('x1', String(centerX));
+            line.setAttribute('y1', String(centerY));
+
             // Calculate node position (approximate)
             const rect = node.getBoundingClientRect();
-            const containerRect = svg.getBoundingClientRect();
             const x2 = rect.left - containerRect.left + rect.width / 2;
             const y2 = rect.top - containerRect.top + rect.height / 2;
-            
-            line.setAttribute('x2', x2 || centerX);
-            line.setAttribute('y2', y2 || centerY);
+
+            line.setAttribute('x2', String(Number.isFinite(x2) ? x2 : centerX));
+            line.setAttribute('y2', String(Number.isFinite(y2) ? y2 : centerY));
             line.setAttribute('stroke', '#d6d0c5');
             line.setAttribute('stroke-width', '1');
             line.setAttribute('stroke-dasharray', '4 4');
             line.setAttribute('opacity', '0.5');
-            
+
             svg.appendChild(line);
         });
     }
@@ -318,6 +355,12 @@
 
     function initScrollReveal() {
         const scenes = document.querySelectorAll('.scene');
+        if (!scenes.length) return;
+
+        if (typeof IntersectionObserver !== 'function' || prefersReducedMotion()) {
+            scenes.forEach(scene => scene.classList.add('revealed'));
+            return;
+        }
 
         const observer = new IntersectionObserver((entries) => {
             entries.forEach(entry => {
@@ -347,20 +390,22 @@
         });
 
         // Add styles for revealed state
-        const style = document.createElement('style');
-        style.textContent = `
-            .scene.revealed { opacity: 1 !important; transform: translateY(0) !important; }
-            .content-block, .stats-row, .data-table, .trigger-list, .lesson, .upnext-item, .card, .callout, blockquote {
-                opacity: 0;
-                transform: translateY(16px);
-                transition: opacity 0.5s var(--ease), transform 0.5s var(--ease);
-            }
-            .child-revealed {
-                opacity: 1 !important;
-                transform: translateY(0) !important;
-            }
-        `;
-        document.head.appendChild(style);
+        if (document.head) {
+            const style = document.createElement('style');
+            style.textContent = `
+                .scene.revealed { opacity: 1 !important; transform: translateY(0) !important; }
+                .content-block, .stats-row, .data-table, .trigger-list, .lesson, .upnext-item, .card, .callout, blockquote {
+                    opacity: 0;
+                    transform: translateY(16px);
+                    transition: opacity 0.5s var(--ease), transform 0.5s var(--ease);
+                }
+                .child-revealed {
+                    opacity: 1 !important;
+                    transform: translateY(0) !important;
+                }
+            `;
+            document.head.appendChild(style);
+        }
 
         // Reveal hook immediately
         const hook = document.querySelector('.scene-hook');
@@ -376,7 +421,7 @@
 
     function initArchAnimation() {
         const archDiagram = document.querySelector('.arch-diagram');
-        if (!archDiagram) return;
+        if (!archDiagram || prefersReducedMotion() || typeof IntersectionObserver !== 'function') return;
 
         const connectors = archDiagram.querySelectorAll('.arch-connector');
         const boxes = archDiagram.querySelectorAll('.arch-box');
@@ -403,7 +448,7 @@
 
         // Animate when in view
         const observer = new IntersectionObserver((entries) => {
-            if (entries[0].isIntersecting) {
+            if (entries[0] && entries[0].isIntersecting) {
                 animateArchDiagram();
                 observer.disconnect();
             }
@@ -466,6 +511,7 @@
         codeBlocks.forEach(block => {
             // Create copy button
             const copyBtn = document.createElement('button');
+            copyBtn.type = 'button';
             copyBtn.className = 'code-copy-btn';
             copyBtn.innerHTML = `
                 <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -492,20 +538,21 @@
             copyBtn.addEventListener('click', async () => {
                 const codeContent = block.querySelector('.code-content');
                 if (!codeContent) return;
+                const label = copyBtn.querySelector('span');
 
                 try {
-                    await navigator.clipboard.writeText(codeContent.textContent);
+                    await writeClipboardText(codeContent.textContent);
                     copyBtn.classList.add('copied');
-                    copyBtn.querySelector('span').textContent = 'Copied!';
+                    if (label) label.textContent = 'Copied!';
 
                     setTimeout(() => {
                         copyBtn.classList.remove('copied');
-                        copyBtn.querySelector('span').textContent = 'Copy';
+                        if (label) label.textContent = 'Copy';
                     }, 2000);
                 } catch (err) {
-                    copyBtn.querySelector('span').textContent = 'Failed';
+                    if (label) label.textContent = 'Failed';
                     setTimeout(() => {
-                        copyBtn.querySelector('span').textContent = 'Copy';
+                        if (label) label.textContent = 'Copy';
                     }, 2000);
                 }
             });
@@ -573,6 +620,7 @@
 
     function initStatCounters() {
         const stats = document.querySelectorAll('.stat-value');
+        if (!stats.length || prefersReducedMotion() || typeof IntersectionObserver !== 'function') return;
 
         const observer = new IntersectionObserver((entries) => {
             entries.forEach(entry => {
@@ -588,26 +636,26 @@
         });
 
         function animateCounter(element) {
-            const finalValue = parseInt(element.textContent, 10);
-            if (isNaN(finalValue)) return;
+            const finalValue = Number.parseInt(element.textContent, 10);
+            if (!Number.isFinite(finalValue)) return;
 
             const duration = 1000;
             const startTime = performance.now();
 
             function update(currentTime) {
-                const elapsed = currentTime - startTime;
+                const elapsed = Math.max(0, currentTime - startTime);
                 const progress = Math.min(elapsed / duration, 1);
 
                 // Easing function (ease-out)
                 const eased = 1 - Math.pow(1 - progress, 3);
                 const current = Math.round(eased * finalValue);
 
-                element.textContent = current;
+                element.textContent = String(current);
 
                 if (progress < 1) {
                     requestAnimationFrame(update);
                 } else {
-                    element.textContent = finalValue;
+                    element.textContent = String(finalValue);
                 }
             }
 
@@ -624,11 +672,12 @@
         let timeout;
 
         document.addEventListener('keydown', (e) => {
+            if (isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
             clearTimeout(timeout);
-            
-            if (e.key.length === 1 && /[a-z]/i.test(e.key)) {
-                buffer += e.key.toLowerCase();
-                
+
+            if (typeof e.key === 'string' && e.key.length === 1 && /[a-z]/i.test(e.key)) {
+                buffer = (buffer + e.key.toLowerCase()).slice(-20);
+
                 if (buffer.includes('goodnight')) {
                     buffer = '';
                     showGoodnight();
@@ -718,6 +767,16 @@
         // Delay chaos lines until layout stabilizes
         setTimeout(initChaosLines, 100);
     }
+
+    window.__kagamiSmartHome = {
+        computeScrollProgress,
+        isEditableTarget,
+        initReadingProgress,
+        initStickyNav,
+        initArchDiagram,
+        initChaosLines,
+        initEasterEgg
+    };
 
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', init);

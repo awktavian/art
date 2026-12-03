@@ -4,13 +4,24 @@
 (function() {
   'use strict';
 
-  const { packages, apps, packageDeps, coreModules, coreDeps, dataFlows, langColors } = window.ARCH_DATA;
+  const rawData = window.ARCH_DATA && typeof window.ARCH_DATA === 'object' ? window.ARCH_DATA : {};
+  const packages = Array.isArray(rawData.packages) ? rawData.packages : [];
+  const apps = Array.isArray(rawData.apps) ? rawData.apps : [];
+  const packageDeps = Array.isArray(rawData.packageDeps) ? rawData.packageDeps : [];
+  const coreModules = Array.isArray(rawData.coreModules) ? rawData.coreModules : [];
+  const coreDeps = Array.isArray(rawData.coreDeps) ? rawData.coreDeps : [];
+  const dataFlows = Array.isArray(rawData.dataFlows) ? rawData.dataFlows : [];
+  const langColors = rawData.langColors && typeof rawData.langColors === 'object' ? rawData.langColors : {};
 
   // State
   let currentView = 'packages';
   let selectedNode = null;
   let simulation = null;
   let transform = { x: 0, y: 0, k: 1 };
+  let zoomBound = false;
+  let animFrameId = null;
+  const nodeElementMap = new Map();
+  const linkElementMap = new Map();
 
   // DOM Elements
   const svg = document.getElementById('graph');
@@ -22,13 +33,53 @@
   const packageList = document.getElementById('package-list');
 
   // SVG setup
-  let width, height;
+  let width = 800, height = 600;
   let g; // Main group for transform
 
+  function escapeHtml(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function safeColor(value, fallback = '#6366f1') {
+    if (typeof value !== 'string') return fallback;
+    const trimmed = value.trim();
+    if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed)) return trimmed;
+    if (/^(rgb|rgba|hsl|hsla)\(\s*[0-9.,%\s+-]+\)$/.test(trimmed)) return trimmed;
+    if (/^var\(--[A-Za-z0-9_-]+\)$/.test(trimmed)) return trimmed;
+    if (/^[a-zA-Z]{3,24}$/.test(trimmed)) return trimmed;
+    return fallback;
+  }
+
+  function ownColor(map, key, fallback = '#6366f1') {
+    if (!map || typeof map !== 'object') return fallback;
+    if (typeof key === 'string' && Object.prototype.hasOwnProperty.call(map, key)) {
+      return safeColor(map[key], fallback);
+    }
+    return fallback;
+  }
+
+  function safePositiveNumber(value, fallback = 0) {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? n : fallback;
+  }
+
+  function cancelAnimation() {
+    if (animFrameId !== null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(animFrameId);
+      animFrameId = null;
+    }
+  }
+
   function initSVG() {
-    const rect = svg.getBoundingClientRect();
-    width = rect.width;
-    height = rect.height;
+    if (!svg) return;
+    const rect = typeof svg.getBoundingClientRect === 'function' ? svg.getBoundingClientRect() : null;
+    width = rect && Number.isFinite(rect.width) && rect.width > 0 ? rect.width : 800;
+    height = rect && Number.isFinite(rect.height) && rect.height > 0 ? rect.height : 600;
 
     // Clear SVG
     svg.innerHTML = '';
@@ -66,8 +117,11 @@
     const nodesGroup = createSVGElement('g', { class: 'nodes' });
     g.appendChild(nodesGroup);
 
-    // Setup zoom/pan
-    setupZoom();
+    // Setup zoom/pan once to prevent listener leaks on resize
+    if (!zoomBound) {
+      setupZoom();
+      zoomBound = true;
+    }
   }
 
   function createSVGElement(tag, attrs = {}) {
@@ -79,8 +133,9 @@
   }
 
   function setupZoom() {
+    if (!svg) return;
     let isPanning = false;
-    let startX, startY;
+    let startX = 0, startY = 0;
 
     svg.addEventListener('mousedown', (e) => {
       if (e.target === svg || e.target === g) {
@@ -112,15 +167,16 @@
     svg.addEventListener('wheel', (e) => {
       e.preventDefault();
       const delta = e.deltaY > 0 ? 0.9 : 1.1;
-      const newK = Math.max(0.3, Math.min(3, transform.k * delta));
+      const prevK = Number.isFinite(transform.k) && transform.k > 0 ? transform.k : 1;
+      const newK = Math.max(0.3, Math.min(3, prevK * delta));
 
       // Zoom toward mouse position
       const rect = svg.getBoundingClientRect();
-      const mouseX = e.clientX - rect.left;
-      const mouseY = e.clientY - rect.top;
+      const mouseX = e.clientX - (rect ? rect.left : 0);
+      const mouseY = e.clientY - (rect ? rect.top : 0);
 
-      transform.x = mouseX - (mouseX - transform.x) * (newK / transform.k);
-      transform.y = mouseY - (mouseY - transform.y) * (newK / transform.k);
+      transform.x = mouseX - (mouseX - transform.x) * (newK / prevK);
+      transform.y = mouseY - (mouseY - transform.y) * (newK / prevK);
       transform.k = newK;
 
       updateTransform();
@@ -128,6 +184,7 @@
   }
 
   function updateTransform() {
+    if (!g) return;
     g.setAttribute('transform', `translate(${transform.x}, ${transform.y}) scale(${transform.k})`);
   }
 
@@ -137,24 +194,20 @@
     const alpha = 1;
     const alphaDecay = 0.02;
     const velocityDecay = 0.4;
+    const safeWidth = Math.max(1, width);
+    const safeHeight = Math.max(1, height);
 
     // Initialize positions
+    const count = Math.max(1, nodes.length);
     nodes.forEach((node, i) => {
-      if (node.x === undefined) {
-        const angle = (i / nodes.length) * 2 * Math.PI;
-        const radius = Math.min(width, height) * 0.3;
-        node.x = width / 2 + Math.cos(angle) * radius;
-        node.y = height / 2 + Math.sin(angle) * radius;
+      if (!Number.isFinite(node.x) || !Number.isFinite(node.y)) {
+        const angle = (i / count) * 2 * Math.PI;
+        const radius = Math.min(safeWidth, safeHeight) * 0.3;
+        node.x = safeWidth / 2 + Math.cos(angle) * radius;
+        node.y = safeHeight / 2 + Math.sin(angle) * radius;
       }
       node.vx = 0;
       node.vy = 0;
-    });
-
-    // Create link map for quick lookup
-    const linkMap = new Map();
-    links.forEach(link => {
-      const key = `${link.source}-${link.target}`;
-      linkMap.set(key, link);
     });
 
     // Node map for quick lookup
@@ -169,8 +222,8 @@
       // Apply forces
       nodes.forEach(node => {
         // Center force
-        node.vx += (width / 2 - node.x) * 0.01;
-        node.vy += (height / 2 - node.y) * 0.01;
+        node.vx += (safeWidth / 2 - node.x) * 0.01;
+        node.vy += (safeHeight / 2 - node.y) * 0.01;
       });
 
       // Repulsion between nodes
@@ -195,10 +248,10 @@
         }
       }
 
-      // Link forces
+      // Link forces (support both {from, to} and {source, target} shapes)
       links.forEach(link => {
-        const source = nodeMap.get(link.source);
-        const target = nodeMap.get(link.target);
+        const source = nodeMap.get(link.source ?? link.from);
+        const target = nodeMap.get(link.target ?? link.to);
         if (!source || !target) return;
 
         let dx = target.x - source.x;
@@ -216,17 +269,17 @@
         target.vy -= dy * force;
       });
 
-      // Apply velocity
+      // Apply velocity with safe margin clamping even on small viewports
+      const effMarginX = Math.min(50, safeWidth / 2);
+      const effMarginY = Math.min(50, safeHeight / 2);
       nodes.forEach(node => {
         node.vx *= velocityDecay;
         node.vy *= velocityDecay;
         node.x += node.vx * currentAlpha;
         node.y += node.vy * currentAlpha;
 
-        // Keep in bounds
-        const margin = 50;
-        node.x = Math.max(margin, Math.min(width - margin, node.x));
-        node.y = Math.max(margin, Math.min(height - margin, node.y));
+        node.x = Math.max(effMarginX, Math.min(safeWidth - effMarginX, node.x));
+        node.y = Math.max(effMarginY, Math.min(safeHeight - effMarginY, node.y));
       });
 
       currentAlpha *= (1 - alphaDecay);
@@ -236,12 +289,61 @@
     return { tick, nodes, links, nodeMap };
   }
 
+  function syncSimulationPositions(validDeps) {
+    if (!simulation) return;
+    simulation.nodes.forEach(node => {
+      const group = nodeElementMap.get(node.id);
+      if (group) {
+        group.setAttribute('transform', `translate(${node.x}, ${node.y})`);
+      }
+    });
+
+    validDeps.forEach(dep => {
+      const source = simulation.nodeMap.get(dep.from);
+      const target = simulation.nodeMap.get(dep.to);
+      if (!source || !target) return;
+
+      const line = linkElementMap.get(`${dep.from}\0${dep.to}`);
+      if (line) {
+        line.setAttribute('x1', source.x);
+        line.setAttribute('y1', source.y);
+        line.setAttribute('x2', target.x);
+        line.setAttribute('y2', target.y);
+      }
+    });
+  }
+
+  function runSimulationLoop(validDeps) {
+    cancelAnimation();
+    const reduceMotion = typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduceMotion || typeof requestAnimationFrame !== 'function') {
+      let steps = 0;
+      while (steps < 120 && simulation.tick()) steps++;
+      syncSimulationPositions(validDeps);
+      return;
+    }
+
+    function animate() {
+      if (!simulation || !simulation.tick()) {
+        animFrameId = null;
+        return;
+      }
+      syncSimulationPositions(validDeps);
+      animFrameId = requestAnimationFrame(animate);
+    }
+    animFrameId = requestAnimationFrame(animate);
+  }
+
   // Render functions
   function renderPackageView() {
+    if (!g) return;
     const linksGroup = g.querySelector('.links');
     const nodesGroup = g.querySelector('.nodes');
     linksGroup.innerHTML = '';
     nodesGroup.innerHTML = '';
+    nodeElementMap.clear();
+    linkElementMap.clear();
 
     // Combine packages and apps as nodes
     const allNodes = [
@@ -257,14 +359,16 @@
 
     // Render links
     validDeps.forEach(dep => {
+      const strength = safePositiveNumber(dep.strength, 1);
       const line = createSVGElement('line', {
         class: 'link',
         'data-source': dep.from,
         'data-target': dep.to,
-        'stroke-width': Math.max(1, Math.min(4, dep.strength / 20)),
+        'stroke-width': Math.max(1, Math.min(4, strength / 20)),
         'marker-end': 'url(#arrowhead)'
       });
       linksGroup.appendChild(line);
+      linkElementMap.set(`${dep.from}\0${dep.to}`, line);
     });
 
     // Render nodes
@@ -274,14 +378,15 @@
         'data-id': node.id
       });
 
+      const loc = safePositiveNumber(node.loc, 0);
       const radius = node.type === 'package'
-        ? Math.max(15, Math.min(40, Math.sqrt(node.loc) / 10))
+        ? Math.max(15, Math.min(40, Math.sqrt(loc) / 10))
         : 12;
 
       const circle = createSVGElement('circle', {
         class: 'node-circle',
         r: radius,
-        fill: langColors[node.lang] || langColors.mixed
+        fill: ownColor(langColors, node.lang, ownColor(langColors, 'mixed', '#6366f1'))
       });
       group.appendChild(circle);
 
@@ -289,7 +394,7 @@
         class: 'node-label',
         y: radius + 14
       });
-      label.textContent = node.name.replace('kagami_', '').replace('kagami-', '').replace('app_', '');
+      label.textContent = String(node.name ?? '').replace('kagami_', '').replace('kagami-', '').replace('app_', '');
       group.appendChild(label);
 
       // Events
@@ -298,48 +403,23 @@
       group.addEventListener('click', () => selectNode(node));
 
       nodesGroup.appendChild(group);
+      nodeElementMap.set(node.id, group);
     });
 
-    // Animation loop
-    function animate() {
-      if (!simulation.tick()) return;
-
-      // Update positions
-      simulation.nodes.forEach(node => {
-        const group = nodesGroup.querySelector(`[data-id="${node.id}"]`);
-        if (group) {
-          group.setAttribute('transform', `translate(${node.x}, ${node.y})`);
-        }
-      });
-
-      // Update links
-      validDeps.forEach(dep => {
-        const source = simulation.nodeMap.get(dep.from);
-        const target = simulation.nodeMap.get(dep.to);
-        if (!source || !target) return;
-
-        const line = linksGroup.querySelector(`[data-source="${dep.from}"][data-target="${dep.to}"]`);
-        if (line) {
-          line.setAttribute('x1', source.x);
-          line.setAttribute('y1', source.y);
-          line.setAttribute('x2', target.x);
-          line.setAttribute('y2', target.y);
-        }
-      });
-
-      requestAnimationFrame(animate);
-    }
-    requestAnimationFrame(animate);
+    runSimulationLoop(validDeps);
 
     // Populate sidebar
     renderPackageList();
   }
 
   function renderCoreView() {
+    if (!g) return;
     const linksGroup = g.querySelector('.links');
     const nodesGroup = g.querySelector('.nodes');
     linksGroup.innerHTML = '';
     nodesGroup.innerHTML = '';
+    nodeElementMap.clear();
+    linkElementMap.clear();
 
     const nodes = coreModules.map(m => ({ ...m, type: 'module' }));
     const nodeIds = new Set(nodes.map(n => n.id));
@@ -349,14 +429,16 @@
 
     // Render links
     validDeps.forEach(dep => {
+      const strength = safePositiveNumber(dep.strength, 1);
       const line = createSVGElement('line', {
         class: 'link',
         'data-source': dep.from,
         'data-target': dep.to,
-        'stroke-width': Math.max(1, Math.min(3, dep.strength / 8)),
+        'stroke-width': Math.max(1, Math.min(3, strength / 8)),
         'marker-end': 'url(#arrowhead)'
       });
       linksGroup.appendChild(line);
+      linkElementMap.set(`${dep.from}\0${dep.to}`, line);
     });
 
     // Render nodes with module-specific styling
@@ -378,8 +460,9 @@
         'data-id': node.id
       });
 
-      const radius = Math.max(12, Math.min(35, Math.sqrt(node.files) * 4));
-      const color = moduleColors[node.id] || moduleColors.default;
+      const files = safePositiveNumber(node.files, 0);
+      const radius = Math.max(12, Math.min(35, Math.sqrt(files) * 4));
+      const color = ownColor(moduleColors, node.id, moduleColors.default);
 
       const circle = createSVGElement('circle', {
         class: 'node-circle',
@@ -392,7 +475,7 @@
         class: 'node-label',
         y: radius + 12
       });
-      label.textContent = node.name;
+      label.textContent = String(node.name ?? '');
       group.appendChild(label);
 
       group.addEventListener('mouseenter', (e) => showTooltip(e, node));
@@ -400,45 +483,23 @@
       group.addEventListener('click', () => selectNode(node));
 
       nodesGroup.appendChild(group);
+      nodeElementMap.set(node.id, group);
     });
 
-    // Animation
-    function animate() {
-      if (!simulation.tick()) return;
-
-      simulation.nodes.forEach(node => {
-        const group = nodesGroup.querySelector(`[data-id="${node.id}"]`);
-        if (group) {
-          group.setAttribute('transform', `translate(${node.x}, ${node.y})`);
-        }
-      });
-
-      validDeps.forEach(dep => {
-        const source = simulation.nodeMap.get(dep.from);
-        const target = simulation.nodeMap.get(dep.to);
-        if (!source || !target) return;
-
-        const line = linksGroup.querySelector(`[data-source="${dep.from}"][data-target="${dep.to}"]`);
-        if (line) {
-          line.setAttribute('x1', source.x);
-          line.setAttribute('y1', source.y);
-          line.setAttribute('x2', target.x);
-          line.setAttribute('y2', target.y);
-        }
-      });
-
-      requestAnimationFrame(animate);
-    }
-    requestAnimationFrame(animate);
+    runSimulationLoop(validDeps);
 
     renderCoreModuleList();
   }
 
   function renderFlowView() {
+    if (!g) return;
+    cancelAnimation();
     const linksGroup = g.querySelector('.links');
     const nodesGroup = g.querySelector('.nodes');
     linksGroup.innerHTML = '';
     nodesGroup.innerHTML = '';
+    nodeElementMap.clear();
+    linkElementMap.clear();
 
     // Create flow nodes
     const flowNodes = [
@@ -545,6 +606,7 @@
   }
 
   function renderFlowLegend() {
+    if (!packageList) return;
     packageList.innerHTML = `
       <div class="legend-item"><span class="legend-dot" style="background: #64748b"></span> External</div>
       <div class="legend-item"><span class="legend-dot" style="background: #6366f1"></span> Core Module</div>
@@ -556,14 +618,17 @@
   }
 
   function renderPackageList() {
+    if (!packageList) return;
     packageList.innerHTML = '';
     packages.forEach(pkg => {
       const item = document.createElement('div');
       item.className = 'package-item';
+      const dotColor = ownColor(langColors, pkg.lang, ownColor(langColors, 'mixed', '#6366f1'));
+      const displayName = String(pkg.name ?? '').replace('kagami_', '').replace('kagami-', '');
       item.innerHTML = `
-        <span class="package-dot" style="background: ${langColors[pkg.lang]}"></span>
-        <span class="package-name">${pkg.name.replace('kagami_', '').replace('kagami-', '')}</span>
-        <span class="package-count">${pkg.modules}</span>
+        <span class="package-dot" style="background: ${escapeHtml(dotColor)}"></span>
+        <span class="package-name">${escapeHtml(displayName)}</span>
+        <span class="package-count">${escapeHtml(pkg.modules ?? '')}</span>
       `;
       item.addEventListener('click', () => {
         document.querySelectorAll('.package-item').forEach(i => i.classList.remove('active'));
@@ -575,14 +640,15 @@
   }
 
   function renderCoreModuleList() {
+    if (!packageList) return;
     packageList.innerHTML = '';
     coreModules.forEach(mod => {
       const item = document.createElement('div');
       item.className = 'package-item';
       item.innerHTML = `
         <span class="package-dot" style="background: #6366f1"></span>
-        <span class="package-name">${mod.name}</span>
-        <span class="package-count">${mod.files}</span>
+        <span class="package-name">${escapeHtml(mod.name)}</span>
+        <span class="package-count">${escapeHtml(mod.files ?? '')}</span>
       `;
       item.addEventListener('click', () => {
         document.querySelectorAll('.package-item').forEach(i => i.classList.remove('active'));
@@ -595,40 +661,46 @@
 
   // Tooltip
   function showTooltip(e, node) {
+    if (!tooltip || !svg || !node) return;
     const rect = svg.getBoundingClientRect();
 
     let statsHtml = '';
-    if (node.loc) {
+    const loc = safePositiveNumber(node.loc, 0);
+    if (loc > 0) {
       statsHtml = `
         <div class="tooltip-stats">
-          <div class="tooltip-stat"><strong>${(node.loc / 1000).toFixed(1)}K</strong> LOC</div>
-          <div class="tooltip-stat"><strong>${node.modules || node.files || '?'}</strong> ${node.modules ? 'modules' : 'files'}</div>
+          <div class="tooltip-stat"><strong>${escapeHtml((loc / 1000).toFixed(1))}K</strong> LOC</div>
+          <div class="tooltip-stat"><strong>${escapeHtml(node.modules || node.files || '?')}</strong> ${node.modules ? 'modules' : 'files'}</div>
         </div>
       `;
     }
 
     tooltip.innerHTML = `
-      <div class="tooltip-title">${node.name}</div>
-      <div class="tooltip-desc">${node.desc || ''}</div>
+      <div class="tooltip-title">${escapeHtml(node.name)}</div>
+      <div class="tooltip-desc">${escapeHtml(node.desc || '')}</div>
       ${statsHtml}
     `;
 
-    tooltip.style.left = `${e.clientX - rect.left + 15}px`;
-    tooltip.style.top = `${e.clientY - rect.top + 15}px`;
+    const clientX = e && Number.isFinite(e.clientX) ? e.clientX : 0;
+    const clientY = e && Number.isFinite(e.clientY) ? e.clientY : 0;
+    tooltip.style.left = `${clientX - (rect ? rect.left : 0) + 15}px`;
+    tooltip.style.top = `${clientY - (rect ? rect.top : 0) + 15}px`;
     tooltip.classList.add('visible');
   }
 
   function hideTooltip() {
+    if (!tooltip) return;
     tooltip.classList.remove('visible');
   }
 
   // Detail panel
   function selectNode(node) {
+    if (!node) return;
     selectedNode = node;
 
-    // Update visual selection
+    // Update visual selection using Map lookup (no raw CSS selector injection)
     document.querySelectorAll('.node').forEach(n => n.classList.remove('selected'));
-    const nodeEl = document.querySelector(`.node[data-id="${node.id}"]`);
+    const nodeEl = nodeElementMap.get(node.id);
     if (nodeEl) nodeEl.classList.add('selected');
 
     // Highlight connected links
@@ -641,22 +713,25 @@
       }
     });
 
+    if (!detailPanel || !detailContent) return;
+
     // Show detail panel
-    detailTitle.textContent = node.name;
+    if (detailTitle) detailTitle.textContent = String(node.name ?? '');
 
     // Find dependencies
     const deps = currentView === 'packages' ? packageDeps : coreDeps;
     const outgoing = deps.filter(d => d.from === node.id);
     const incoming = deps.filter(d => d.to === node.id);
+    const loc = safePositiveNumber(node.loc, 0);
 
     detailContent.innerHTML = `
       <div class="detail-section">
         <div class="detail-section-title">Info</div>
-        ${node.desc ? `<div class="detail-row"><span class="detail-label">Description</span></div><p style="font-size: 12px; color: var(--text-secondary); margin: 8px 0;">${node.desc}</p>` : ''}
-        ${node.lang ? `<div class="detail-row"><span class="detail-label">Language</span><span class="detail-value">${node.lang}</span></div>` : ''}
-        ${node.loc ? `<div class="detail-row"><span class="detail-label">Lines of Code</span><span class="detail-value">${(node.loc / 1000).toFixed(1)}K</span></div>` : ''}
-        ${node.modules ? `<div class="detail-row"><span class="detail-label">Modules</span><span class="detail-value">${node.modules}</span></div>` : ''}
-        ${node.files ? `<div class="detail-row"><span class="detail-label">Files</span><span class="detail-value">${node.files}</span></div>` : ''}
+        ${node.desc ? `<div class="detail-row"><span class="detail-label">Description</span></div><p style="font-size: 12px; color: var(--text-secondary); margin: 8px 0;">${escapeHtml(node.desc)}</p>` : ''}
+        ${node.lang ? `<div class="detail-row"><span class="detail-label">Language</span><span class="detail-value">${escapeHtml(node.lang)}</span></div>` : ''}
+        ${loc > 0 ? `<div class="detail-row"><span class="detail-label">Lines of Code</span><span class="detail-value">${escapeHtml((loc / 1000).toFixed(1))}K</span></div>` : ''}
+        ${node.modules ? `<div class="detail-row"><span class="detail-label">Modules</span><span class="detail-value">${escapeHtml(node.modules)}</span></div>` : ''}
+        ${node.files ? `<div class="detail-row"><span class="detail-label">Files</span><span class="detail-value">${escapeHtml(node.files)}</span></div>` : ''}
       </div>
 
       ${outgoing.length > 0 ? `
@@ -664,10 +739,10 @@
           <div class="detail-section-title">Depends On (${outgoing.length})</div>
           <div class="detail-deps">
             ${outgoing.map(d => `
-              <div class="detail-dep" data-id="${d.to}">
+              <div class="detail-dep" data-id="${escapeHtml(d.to)}">
                 <span class="detail-dep-arrow">→</span>
-                ${d.to.replace('kagami_', '').replace('kagami-', '')}
-                <span class="detail-dep-count">${d.strength} refs</span>
+                ${escapeHtml(String(d.to ?? '').replace('kagami_', '').replace('kagami-', ''))}
+                <span class="detail-dep-count">${escapeHtml(d.strength ?? 0)} refs</span>
               </div>
             `).join('')}
           </div>
@@ -679,10 +754,10 @@
           <div class="detail-section-title">Used By (${incoming.length})</div>
           <div class="detail-deps">
             ${incoming.map(d => `
-              <div class="detail-dep" data-id="${d.from}">
+              <div class="detail-dep" data-id="${escapeHtml(d.from)}">
                 <span class="detail-dep-arrow">←</span>
-                ${d.from.replace('kagami_', '').replace('kagami-', '')}
-                <span class="detail-dep-count">${d.strength} refs</span>
+                ${escapeHtml(String(d.from ?? '').replace('kagami_', '').replace('kagami-', ''))}
+                <span class="detail-dep-count">${escapeHtml(d.strength ?? 0)} refs</span>
               </div>
             `).join('')}
           </div>
@@ -706,7 +781,7 @@
   }
 
   function closeDetail() {
-    detailPanel.classList.remove('open');
+    if (detailPanel) detailPanel.classList.remove('open');
     selectedNode = null;
     document.querySelectorAll('.node').forEach(n => n.classList.remove('selected'));
     document.querySelectorAll('.link').forEach(l => l.classList.remove('highlighted'));
@@ -714,8 +789,10 @@
 
   // View switching
   function switchView(view) {
+    cancelAnimation();
     currentView = view;
     transform = { x: 0, y: 0, k: 1 };
+    updateTransform();
 
     document.querySelectorAll('.nav-btn').forEach(btn => {
       btn.classList.toggle('active', btn.dataset.view === view);
@@ -741,7 +818,7 @@
     btn.addEventListener('click', () => switchView(btn.dataset.view));
   });
 
-  detailClose.addEventListener('click', closeDetail);
+  if (detailClose) detailClose.addEventListener('click', closeDetail);
 
   // Handle resize
   let resizeTimeout;
@@ -752,6 +829,16 @@
       switchView(currentView);
     }, 200);
   });
+
+  window.__kagamiArchMain = {
+    escapeHtml,
+    safeColor,
+    createSimulation,
+    selectNode,
+    showTooltip,
+    switchView,
+    initSVG
+  };
 
   // Initialize
   initSVG();

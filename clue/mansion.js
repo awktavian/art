@@ -20,24 +20,79 @@
 'use strict';
 
 // ═══════════════════════════════════════════════════════════════
+// HELPERS
+// ═══════════════════════════════════════════════════════════════
+
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function safeColor(value, fallback = '#c9a227') {
+    if (typeof value !== 'string') return fallback;
+    const trimmed = value.trim();
+    if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed)) return trimmed;
+    if (/^(rgb|rgba|hsl|hsla)\(\s*[0-9.,%\s+-]+\)$/.test(trimmed)) return trimmed;
+    if (/^var\(--[A-Za-z0-9_-]+\)$/.test(trimmed)) return trimmed;
+    if (/^[a-zA-Z]{3,24}$/.test(trimmed)) return trimmed;
+    return fallback;
+}
+
+function ownLookup(map, key) {
+    if (!map || typeof map !== 'object' || typeof key !== 'string') return undefined;
+    return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined;
+}
+
+function readVisits() {
+    try {
+        const raw = localStorage.getItem('mansion_visits');
+        const parsed = Number.parseInt(raw || '0', 10);
+        return Number.isFinite(parsed) && parsed >= 0 ? parsed + 1 : 1;
+    } catch {
+        return 1;
+    }
+}
+
+function readSecrets() {
+    try {
+        const parsed = JSON.parse(localStorage.getItem('mansion_secrets') || '[]');
+        return Array.isArray(parsed) ? parsed.filter(item => typeof item === 'string') : [];
+    } catch {
+        return [];
+    }
+}
+
+function safeWriteStorage(key, value) {
+    try {
+        localStorage.setItem(key, value);
+    } catch {
+        // Private mode or storage disabled.
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════
 // STATE
 // ═══════════════════════════════════════════════════════════════
 
 const state = {
     loaded: false,
-    visits: parseInt(localStorage.getItem('mansion_visits') || '0') + 1,
-    secretsFound: JSON.parse(localStorage.getItem('mansion_secrets') || '[]'),
+    visits: readVisits(),
+    secretsFound: readSecrets(),
     currentEnding: null,
-    mouse: { x: window.innerWidth / 2, y: window.innerHeight / 2 },
+    mouse: { x: (window.innerWidth || 0) / 2, y: (window.innerHeight || 0) / 2 },
     typed: { buffer: '', timeout: null },
     konami: { sequence: [], target: [38, 38, 40, 40, 37, 39, 37, 39, 66, 65] },
     candles: [],
     dust: [],
-    isMobile: /Android|iPhone|iPad|iPod/i.test(navigator.userAgent),
-    reducedMotion: window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    isMobile: /Android|iPhone|iPad|iPod/i.test((typeof navigator !== 'undefined' && navigator.userAgent) || ''),
+    reducedMotion: typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
 };
 
-localStorage.setItem('mansion_visits', state.visits.toString());
+safeWriteStorage('mansion_visits', state.visits.toString());
 
 // ═══════════════════════════════════════════════════════════════
 // ELEMENTS
@@ -75,6 +130,10 @@ const elements = {
 // ═══════════════════════════════════════════════════════════════
 
 function initLoading() {
+    if (!elements.loading || !elements.loadingProgress) {
+        finishLoading();
+        return;
+    }
     let progress = 0;
     const interval = setInterval(() => {
         progress += Math.random() * 15 + 5;
@@ -88,7 +147,7 @@ function initLoading() {
 }
 
 function finishLoading() {
-    elements.loading.classList.add('hidden');
+    if (elements.loading) elements.loading.classList.add('hidden');
     state.loaded = true;
     initAllSystems();
 }
@@ -98,15 +157,15 @@ function finishLoading() {
 // ═══════════════════════════════════════════════════════════════
 
 function initCursor() {
-    if (state.isMobile) return;
-    
+    if (state.isMobile || !elements.cursor) return;
+
     document.addEventListener('mousemove', e => {
         state.mouse.x = e.clientX;
         state.mouse.y = e.clientY;
         elements.cursor.style.left = e.clientX + 'px';
         elements.cursor.style.top = e.clientY + 'px';
     });
-    
+
     const hoverables = $$('a, button, .room, .structure, .character-card, .passage-item, .ending-btn, .fano-node, .sig-kanji, .modal-close');
     hoverables.forEach(el => {
         el.addEventListener('mouseenter', () => elements.cursor.classList.add('hovering'));
@@ -120,15 +179,17 @@ function initCursor() {
 
 function initCandleCanvas() {
     const canvas = elements.candleCanvas;
+    if (!canvas || typeof canvas.getContext !== 'function') return;
     const ctx = canvas.getContext('2d');
-    
+    if (!ctx) return;
+
     function resize() {
-        canvas.width = window.innerWidth;
-        canvas.height = window.innerHeight;
+        canvas.width = Math.max(1, window.innerWidth || 0);
+        canvas.height = Math.max(1, window.innerHeight || 0);
     }
     resize();
     window.addEventListener('resize', resize);
-    
+
     // Create candle light sources
     const candleCount = state.reducedMotion ? 3 : 7;
     for (let i = 0; i < candleCount; i++) {
@@ -141,15 +202,15 @@ function initCandleCanvas() {
             color: Math.random() > 0.5 ? 'rgba(255, 179, 71,' : 'rgba(201, 162, 39,'
         });
     }
-    
+
     function animate() {
         ctx.clearRect(0, 0, canvas.width, canvas.height);
-        
+
         state.candles.forEach(candle => {
             candle.phase += candle.speed;
             const flicker = Math.sin(candle.phase) * 0.2 + Math.sin(candle.phase * 2.3) * 0.1;
-            const radius = candle.baseRadius * (1 + flicker);
-            
+            const radius = Math.max(1, candle.baseRadius * (1 + flicker));
+
             const gradient = ctx.createRadialGradient(
                 candle.x, candle.y, 0,
                 candle.x, candle.y, radius
@@ -157,13 +218,13 @@ function initCandleCanvas() {
             gradient.addColorStop(0, candle.color + '0.15)');
             gradient.addColorStop(0.5, candle.color + '0.05)');
             gradient.addColorStop(1, 'transparent');
-            
+
             ctx.fillStyle = gradient;
             ctx.beginPath();
             ctx.arc(candle.x, candle.y, radius, 0, Math.PI * 2);
             ctx.fill();
         });
-        
+
         if (!state.reducedMotion) {
             requestAnimationFrame(animate);
         }
@@ -177,11 +238,13 @@ function initCandleCanvas() {
 
 function initDustCanvas() {
     const canvas = elements.dustCanvas;
+    if (!canvas || typeof canvas.getContext !== 'function') return;
     const ctx = canvas.getContext('2d');
-    
+    if (!ctx) return;
+
     function resize() {
-        canvas.width = window.innerWidth;
-        canvas.height = window.innerHeight;
+        canvas.width = Math.max(1, window.innerWidth || 0);
+        canvas.height = Math.max(1, window.innerHeight || 0);
     }
     resize();
     window.addEventListener('resize', resize);
@@ -272,13 +335,20 @@ function animateEvidenceCounters() {
         setTimeout(() => {
             if (el.classList.contains('counted')) return;
             el.classList.add('counted');
-            
-            const target = parseInt(el.dataset.count);
+
+            const target = Number.parseInt(el.dataset && el.dataset.count, 10);
+            if (!Number.isFinite(target)) return;
+
+            if (state.reducedMotion || typeof requestAnimationFrame !== 'function') {
+                el.textContent = target.toLocaleString();
+                return;
+            }
+
             const duration = 2000;
             const start = Date.now();
-            
+
             function update() {
-                const elapsed = Date.now() - start;
+                const elapsed = Math.max(0, Date.now() - start);
                 const progress = Math.min(elapsed / duration, 1);
                 const eased = 1 - Math.pow(1 - progress, 3);
                 const current = Math.floor(target * eased);
@@ -333,57 +403,60 @@ function initRoomInteractions() {
 }
 
 function showRoomDetail(roomId) {
-    const room = window.ROOMS[roomId];
-    if (!room) return;
-    
-    const character = room.character ? window.CHARACTERS[room.character] : null;
-    
+    const room = ownLookup(window.ROOMS, roomId);
+    if (!room || !elements.modalBody || !elements.modal) return;
+
+    const character = room.character ? ownLookup(window.CHARACTERS, room.character) : null;
+    const colonyLabel = String(room.colony ?? '').toUpperCase();
+
     let html = `
         <div class="modal-room">
-            <div style="font-size: 3rem; text-align: center; margin-bottom: 1rem;">${room.icon}</div>
-            <h3>${room.name}</h3>
-            <p class="modal-subtitle">${room.colony.toUpperCase()} ${character ? `· ${character.name}` : ''}</p>
-            <p>${room.description}</p>
-            <p><strong>Function:</strong> ${room.function}</p>
-            <p><code>${room.codePath}</code></p>
+            <div style="font-size: 3rem; text-align: center; margin-bottom: 1rem;">${escapeHtml(room.icon)}</div>
+            <h3>${escapeHtml(room.name)}</h3>
+            <p class="modal-subtitle">${escapeHtml(colonyLabel)} ${character ? `· ${escapeHtml(character.name)}` : ''}</p>
+            <p>${escapeHtml(room.description)}</p>
+            <p><strong>Function:</strong> ${escapeHtml(room.function)}</p>
+            <p><code>${escapeHtml(room.codePath)}</code></p>
     `;
-    
-    if (character) {
+
+    if (character && Array.isArray(character.quotes) && character.quotes.length > 0) {
         const quote = character.quotes[Math.floor(Math.random() * character.quotes.length)];
-        html += `<blockquote>"${quote}"</blockquote>`;
+        html += `<blockquote>"${escapeHtml(quote)}"</blockquote>`;
     }
-    
+
     html += `</div>`;
-    
+
     elements.modalBody.innerHTML = html;
     elements.modal.classList.add('active');
 }
 
 function showCharacterDetail(characterId) {
-    const character = window.CHARACTERS[characterId];
-    if (!character) return;
-    
-    const quote = character.quotes[Math.floor(Math.random() * character.quotes.length)];
-    
+    const character = ownLookup(window.CHARACTERS, characterId);
+    if (!character || !elements.modalBody || !elements.modal) return;
+
+    const quotes = Array.isArray(character.quotes) ? character.quotes : [];
+    const quote = quotes.length > 0 ? quotes[Math.floor(Math.random() * quotes.length)] : '';
+    const borderColor = safeColor(character.color, '#c9a227');
+
     const html = `
-        <div class="modal-character" style="border-left: 3px solid ${character.color};">
+        <div class="modal-character" style="border-left: 3px solid ${escapeHtml(borderColor)};">
             <div style="font-size: 4rem; text-align: center; margin-bottom: 1rem;">${getColonyIcon(character.colony)}</div>
-            <h3>${character.name}</h3>
-            <p class="modal-subtitle">${character.colony} · ${character.basis} · ${character.catastrophe}</p>
-            <p><strong>Room:</strong> ${character.room}</p>
-            <p><strong>Role:</strong> ${character.role}</p>
-            <blockquote>"${quote}"</blockquote>
-            <p>${character.description}</p>
-            <p><code>${character.code}</code></p>
+            <h3>${escapeHtml(character.name)}</h3>
+            <p class="modal-subtitle">${escapeHtml(character.colony)} · ${escapeHtml(character.basis)} · ${escapeHtml(character.catastrophe)}</p>
+            <p><strong>Room:</strong> ${escapeHtml(character.room)}</p>
+            <p><strong>Role:</strong> ${escapeHtml(character.role)}</p>
+            ${quote ? `<blockquote>"${escapeHtml(quote)}"</blockquote>` : ''}
+            <p>${escapeHtml(character.description)}</p>
+            <p><code>${escapeHtml(character.code)}</code></p>
         </div>
     `;
-    
+
     elements.modalBody.innerHTML = html;
     elements.modal.classList.add('active');
 }
 
 function closeModal() {
-    elements.modal.classList.remove('active');
+    if (elements.modal) elements.modal.classList.remove('active');
 }
 
 function getColonyIcon(colony) {
@@ -391,7 +464,7 @@ function getColonyIcon(colony) {
         'Spark': '🔥', 'Forge': '⚒️', 'Flow': '🌊', 'Nexus': '🔗',
         'Beacon': '🗼', 'Grove': '🌿', 'Crystal': '💎', 'Kagami': '🏛️'
     };
-    return icons[colony] || '✧';
+    return ownLookup(icons, colony) || '✧';
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -447,27 +520,35 @@ function clearHighlights() {
 }
 
 function showPassageDetail(passageId) {
+    if (typeof passageId !== 'string' || !Array.isArray(window.SECRET_PASSAGES)) return;
+    if (!elements.modalBody || !elements.modal) return;
     const [from, to] = passageId.split('-');
     const passage = window.SECRET_PASSAGES.find(p => p.from === from && p.to === to);
     if (!passage) return;
-    
+    const fromRoom = ownLookup(window.ROOMS, from);
+    const toRoom = ownLookup(window.ROOMS, to);
+    const fromName = fromRoom ? fromRoom.name : from;
+    const toName = toRoom ? toRoom.name : to;
+    const fanoLine = Array.isArray(passage.fanoLine) ? passage.fanoLine.map(escapeHtml).join(', ') : '';
+    const colonies = Array.isArray(passage.colonies) ? passage.colonies : ['', ''];
+
     const html = `
         <div class="modal-passage">
             <h3>Secret Passage</h3>
-            <p class="modal-subtitle">${window.ROOMS[from].name} ↔ ${window.ROOMS[to].name}</p>
-            <p><strong>Fano Line:</strong> (${passage.fanoLine.join(', ')})</p>
+            <p class="modal-subtitle">${escapeHtml(fromName)} ↔ ${escapeHtml(toName)}</p>
+            <p><strong>Fano Line:</strong> (${fanoLine})</p>
             <p><strong>Composition:</strong></p>
             <p style="font-family: var(--font-mono); color: var(--mansion-gold);">
-                ${passage.colonies[0]} × ${passage.colonies[1]} = ${passage.result}
+                ${escapeHtml(colonies[0])} × ${escapeHtml(colonies[1])} = ${escapeHtml(passage.result)}
             </p>
-            <p>${passage.description}</p>
+            <p>${escapeHtml(passage.description)}</p>
             <blockquote>
                 Every pair of colonies lies on exactly one line.<br>
                 The third colony completes the work.
             </blockquote>
         </div>
     `;
-    
+
     elements.modalBody.innerHTML = html;
     elements.modal.classList.add('active');
 }
@@ -481,7 +562,7 @@ function initEndings() {
         btn.addEventListener('click', () => {
             const ending = btn.dataset.ending;
             showEnding(ending);
-            
+
             // Update button states
             elements.endingBtns.forEach(b => b.classList.remove('active'));
             btn.classList.add('active');
@@ -490,16 +571,16 @@ function initEndings() {
 }
 
 function showEnding(endingId) {
-    const ending = window.ENDINGS[endingId];
-    if (!ending) return;
-    
+    const ending = ownLookup(window.ENDINGS, endingId);
+    if (!ending || !elements.endingContent) return;
+
     state.currentEnding = endingId;
     elements.endingContent.innerHTML = ending.content;
     elements.endingContent.classList.add('visible');
-    
+
     // Update document attribute
     document.documentElement.dataset.ending = endingId;
-    
+
     // Log to console
     console.log(`%c🎬 Ending ${endingId}: ${ending.title}`, 'color: #c9a227; font-size: 1.2em;');
     console.log(`%c"${ending.tagline}"`, 'color: #ffb347; font-style: italic;');
@@ -509,26 +590,35 @@ function showEnding(endingId) {
 // SECRETS
 // ═══════════════════════════════════════════════════════════════
 
+function isEditableTarget(target) {
+    if (!target) return false;
+    if (target.isContentEditable) return true;
+    const tag = typeof target.tagName === 'string' ? target.tagName.toUpperCase() : '';
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
+}
+
 function initSecrets() {
     // Typed sequences
     document.addEventListener('keydown', e => {
+        if (isEditableTarget(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+
         // Konami code
         state.konami.sequence.push(e.keyCode);
         if (state.konami.sequence.length > 10) state.konami.sequence.shift();
-        
+
         if (state.konami.sequence.join(',') === state.konami.target.join(',')) {
             activateKonami();
         }
-        
+
         // Typed words
-        if (e.key.length === 1) {
+        if (typeof e.key === 'string' && e.key.length === 1) {
             clearTimeout(state.typed.timeout);
             state.typed.buffer += e.key.toLowerCase();
             if (state.typed.buffer.length > 20) {
                 state.typed.buffer = state.typed.buffer.slice(-20);
             }
             state.typed.timeout = setTimeout(() => state.typed.buffer = '', 2000);
-            
+
             checkTypedSecrets();
         }
     });
@@ -622,7 +712,7 @@ function activatePassages() {
 function recordSecret(key) {
     if (!state.secretsFound.includes(key)) {
         state.secretsFound.push(key);
-        localStorage.setItem('mansion_secrets', JSON.stringify(state.secretsFound));
+        safeWriteStorage('mansion_secrets', JSON.stringify(state.secretsFound));
     }
 }
 
@@ -631,14 +721,10 @@ function recordSecret(key) {
 // ═══════════════════════════════════════════════════════════════
 
 function initVisitCount() {
-    const ordinal = n => {
-        const s = ['th', 'st', 'nd', 'rd'];
-        const v = n % 100;
-        return n + (s[(v - 20) % 10] || s[v] || s[0]);
-    };
-    
+    if (!elements.visitCount) return;
+
     elements.visitCount.textContent = state.visits;
-    
+
     if (state.secretsFound.length > 0) {
         elements.visitCount.textContent += ` · ${state.secretsFound.length} secrets found`;
     }
@@ -667,36 +753,51 @@ function initConsole() {
         '╚══════════════════════════════════════════════════════════════════╝'
     ].join('\n');
     console.log(banner, 'color: #c9a227; font-family: monospace;');
-    
+
     window['🏠'] = window.mansion = {
         // Investigation
         investigate: (room) => {
-            if (window.ROOMS[room]) {
+            const roomData = ownLookup(window.ROOMS, room);
+            if (roomData) {
                 showRoomDetail(room);
-                return `Investigating ${window.ROOMS[room].name}...`;
+                return `Investigating ${roomData.name}...`;
             }
-            return `Room "${room}" not found. Try: ${Object.keys(window.ROOMS).join(', ')}`;
+            const available = window.ROOMS ? Object.keys(window.ROOMS).join(', ') : '';
+            return `Room "${room}" not found. Try: ${available}`;
         },
-        
+
         // Characters
         suspect: (character) => {
-            if (window.CHARACTERS[character]) {
-                const c = window.CHARACTERS[character];
-                console.log(`%c${c.name} (${c.colony})`, `color: ${c.color}; font-weight: bold;`);
-                console.log(`%c"${c.quotes[0]}"`, 'font-style: italic;');
+            const c = ownLookup(window.CHARACTERS, character);
+            if (c) {
+                console.log(`%c${c.name} (${c.colony})`, `color: ${safeColor(c.color)}; font-weight: bold;`);
+                if (Array.isArray(c.quotes) && c.quotes.length > 0) {
+                    console.log(`%c"${c.quotes[0]}"`, 'font-style: italic;');
+                }
                 return c;
             }
             return `Character "${character}" not found.`;
         },
-        
+
+        showCharacter: (character) => {
+            const c = ownLookup(window.CHARACTERS, character);
+            if (c) {
+                showCharacterDetail(character);
+                return c;
+            }
+            return null;
+        },
+
         suspects: () => {
+            if (!window.CHARACTERS) return;
             Object.values(window.CHARACTERS).forEach(c => {
-                console.log(`%c${c.name}%c — ${c.colony} — ${c.room}`, `color: ${c.color}; font-weight: bold;`, '');
+                console.log(`%c${c.name}%c — ${c.colony} — ${c.room}`, `color: ${safeColor(c.color)}; font-weight: bold;`, '');
             });
         },
-        
+
         // Passages
         passage: (from, to) => {
+            if (!Array.isArray(window.SECRET_PASSAGES)) return 'No passage between those rooms.';
             const p = window.SECRET_PASSAGES.find(
                 sp => (sp.from === from && sp.to === to) || (sp.from === to && sp.to === from)
             );
@@ -707,49 +808,51 @@ function initConsole() {
             }
             return 'No passage between those rooms.';
         },
-        
+
         passages: () => {
+            if (!Array.isArray(window.SECRET_PASSAGES)) return;
             window.SECRET_PASSAGES.forEach(p => {
                 console.log(`%c${p.from} ↔ ${p.to}: ${p.colonies.join(' × ')} = ${p.result}`, 'color: #c9a227;');
             });
         },
-        
+
         // Endings
         ending: (id) => {
-            if (window.ENDINGS[id]) {
+            const ending = ownLookup(window.ENDINGS, id);
+            if (ending) {
                 showEnding(id);
-                return window.ENDINGS[id].tagline;
+                return ending.tagline;
             }
             return 'Endings: A, B, or C';
         },
-        
+
         // Wadsworth
         wadsworth: () => {
             activateWadsworth();
             return "Let me explain...";
         },
-        
+
         // Flames
         flames: () => {
             activateFlames();
             return "Flames... flames on the side of my face...";
         },
-        
+
         // Stats
         stats: () => ({
             visits: state.visits,
             secretsFound: state.secretsFound.length,
             currentEnding: state.currentEnding,
-            rooms: Object.keys(window.ROOMS).length,
-            characters: Object.keys(window.CHARACTERS).length,
-            passages: window.SECRET_PASSAGES.length
+            rooms: window.ROOMS ? Object.keys(window.ROOMS).length : 0,
+            characters: window.CHARACTERS ? Object.keys(window.CHARACTERS).length : 0,
+            passages: Array.isArray(window.SECRET_PASSAGES) ? window.SECRET_PASSAGES.length : 0
         }),
-        
+
         // Help
         help: () => {
             console.log(`
 🏠.investigate(room)  — Examine a room
-🏠.suspect(name)      — Interview a suspect  
+🏠.suspect(name)      — Interview a suspect
 🏠.suspects()         — List all suspects
 🏠.passage(from, to)  — Reveal a secret passage
 🏠.passages()         — Show all passages
@@ -759,7 +862,7 @@ function initConsole() {
 🏠.stats()            — Investigation stats
             `);
         },
-        
+
         // Easter egg
         buttle: () => {
             console.log('%c🏛️ "I buttle, sir."', 'color: #c9a227; font-size: 1.5em;');
@@ -785,7 +888,24 @@ function initAllSystems() {
     initConsole();
 }
 
+window.__kagamiClueMansion = {
+    escapeHtml,
+    safeColor,
+    ownLookup,
+    showRoomDetail,
+    showCharacterDetail,
+    showPassageDetail,
+    showEnding,
+    animateEvidenceCounters,
+    closeModal,
+    state
+};
+
 // Start
-document.addEventListener('DOMContentLoaded', initLoading);
+if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', initLoading);
+} else {
+    initLoading();
+}
 
 })();

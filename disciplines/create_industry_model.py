@@ -18,13 +18,24 @@ Author: AI Workforce Analysis
 Date: January 2025
 """
 
-from openpyxl import Workbook
-from openpyxl.styles import (
-    Font, PatternFill, Border, Side, Alignment
-)
-from openpyxl.utils import get_column_letter
-from datetime import datetime
+import argparse
 import math
+from datetime import datetime
+from pathlib import Path
+
+DEFAULT_OUTPUT = Path(__file__).resolve().parent / "industry_contraction_model.xlsx"
+
+
+def _import_openpyxl():
+    try:
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+        from openpyxl.utils import get_column_letter
+    except ImportError as exc:
+        raise RuntimeError(
+            "openpyxl is required to generate Excel workbooks. Install with: pip install openpyxl"
+        ) from exc
+    return Workbook, Alignment, Border, Font, PatternFill, Side, get_column_letter
 
 # =============================================================================
 # MODEL PARAMETERS & ASSUMPTIONS (Updated for 2025)
@@ -222,27 +233,31 @@ SCENARIOS = {
 def calculate_automation_curve(discipline_data, scenario, year):
     """Calculate automation level using S-curve adoption model."""
     years_from_base = year - BASE_YEAR
-    
-    current = discipline_data['current_automation']
-    peak = discipline_data['peak_automation']
-    ceiling = discipline_data['automation_ceiling']
-    speed = discipline_data['adoption_speed']
-    
-    acceleration = scenario['annual_acceleration']
-    lag = scenario['adoption_lag_years']
-    friction = scenario['economic_friction']
-    
-    effective_years = max(0, years_from_base - lag)
-    
-    # S-curve: logistic function
+
+    current = float(discipline_data['current_automation'])
+    peak = float(discipline_data['peak_automation'])
+    ceiling = float(discipline_data['automation_ceiling'])
+    speed = float(discipline_data['adoption_speed'])
+
+    acceleration = float(scenario['annual_acceleration'])
+    lag = float(scenario['adoption_lag_years'])
+    friction = float(scenario['economic_friction'])
+
+    if speed <= 0 or acceleration <= 0:
+        return max(0.0, min(current, ceiling, 1.0))
+
+    effective_years = max(0.0, years_from_base - lag)
+
+    # S-curve: logistic function with exponent clamping to prevent math.exp overflow
     midpoint = 2.5 / speed
     steepness = acceleration * speed
-    
-    sigmoid = 1 / (1 + math.exp(-steepness * (effective_years - midpoint)))
+    exponent = max(-500.0, min(500.0, -steepness * (effective_years - midpoint)))
+
+    sigmoid = 1.0 / (1.0 + math.exp(exponent))
     theoretical = current + (peak - current) * sigmoid
     actual = min(theoretical * friction, ceiling)
-    
-    return actual
+
+    return max(0.0, min(actual, 1.0))
 
 
 def calculate_headcount_impact(base_headcount, base_automation, new_automation):
@@ -250,13 +265,16 @@ def calculate_headcount_impact(base_headcount, base_automation, new_automation):
     # 55% of automation gains → headcount reduction
     # 45% → productivity gains (existing workers do more)
     REDUCTION_FACTOR = 0.55
-    
-    automation_increase = new_automation - base_automation
+
+    if base_headcount <= 0:
+        return 0.0
+    automation_increase = max(0.0, new_automation - base_automation)
     return base_headcount * automation_increase * REDUCTION_FACTOR
 
 
-def create_model():
+def create_model(output_path: str | Path = DEFAULT_OUTPUT):
     """Create the complete Excel model."""
+    Workbook, Alignment, Border, Font, PatternFill, Side, get_column_letter = _import_openpyxl()
     wb = Workbook()
     
     # Styles
@@ -305,10 +323,11 @@ def create_model():
         cell.fill = header_fill
         cell.border = thin_border
     
+    safe_total_base = total_base if total_base > 0 else 1
     metrics = [
         ('Base Headcount (2025)', total_base, total_base, total_base),
         ('Projected Job Reduction', projections['conservative'], projections['moderate'], projections['aggressive']),
-        ('Reduction %', projections['conservative']/total_base, projections['moderate']/total_base, projections['aggressive']/total_base),
+        ('Reduction %', projections['conservative'] / safe_total_base if total_base > 0 else 0.0, projections['moderate'] / safe_total_base if total_base > 0 else 0.0, projections['aggressive'] / safe_total_base if total_base > 0 else 0.0),
         ('Remaining Workforce', total_base - projections['conservative'], total_base - projections['moderate'], total_base - projections['aggressive']),
         ('Est. Wage Impact ($B)', projections['conservative'] * 140000 / 1e9, projections['moderate'] * 140000 / 1e9, projections['aggressive'] * 140000 / 1e9),
     ]
@@ -467,7 +486,7 @@ def create_model():
             cell.number_format = '#,##0'
         
         total_red = base - current
-        pct_red = total_red / base
+        pct_red = (total_red / base) if base > 0 else 0.0
         
         cell = ws3.cell(row=row_idx, column=len(PROJECTION_YEARS) + 3, value=int(total_red))
         cell.border = thin_border
@@ -535,7 +554,7 @@ def create_model():
         ws4.cell(row=row_idx, column=5, value=results['aggressive']).border = thin_border
         ws4.cell(row=row_idx, column=5).number_format = '#,##0'
         
-        max_red = (base - results['aggressive']) / base
+        max_red = ((base - results['aggressive']) / base) if base > 0 else 0.0
         cell = ws4.cell(row=row_idx, column=6, value=max_red)
         cell.border = thin_border
         cell.number_format = '0.0%'
@@ -688,23 +707,41 @@ def create_model():
     # ==========================================================================
     # Save
     # ==========================================================================
-    output_path = '/Users/schizodactyl/projects/art/disciplines/industry_contraction_model.xlsx'
-    wb.save(output_path)
-    
-    print(f'✅ Model saved: {output_path}')
-    print(f'\n📊 MODEL SUMMARY')
+    resolved_output = Path(output_path).expanduser()
+    resolved_output.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(resolved_output)
+
+    print(f'Model saved: {resolved_output}')
+    print('\nMODEL SUMMARY')
     print('=' * 60)
     print(f'Base Year: {BASE_YEAR}')
-    print(f'Projection: 2030')
+    print('Projection: 2030')
     print(f'Disciplines: {len(DISCIPLINES)}')
     print(f'Total Headcount: {total_base:,}')
-    print(f'\nProjected Reductions by 2030:')
-    print(f'  Conservative: {projections["conservative"]:,} ({projections["conservative"]/total_base:.1%})')
-    print(f'  Moderate:     {projections["moderate"]:,} ({projections["moderate"]/total_base:.1%})')
-    print(f'  Aggressive:   {projections["aggressive"]:,} ({projections["aggressive"]/total_base:.1%})')
-    
-    return output_path, projections, total_base
+    print('\nProjected Reductions by 2030:')
+    denom = total_base if total_base > 0 else 1
+    print(f'  Conservative: {projections["conservative"]:,} ({projections["conservative"]/denom:.1%})')
+    print(f'  Moderate:     {projections["moderate"]:,} ({projections["moderate"]/denom:.1%})')
+    print(f'  Aggressive:   {projections["aggressive"]:,} ({projections["aggressive"]/denom:.1%})')
+
+    return str(resolved_output), projections, total_base
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description='Generate Tech Industry Workforce Contraction Excel Model'
+    )
+    parser.add_argument(
+        '--output',
+        '-o',
+        type=Path,
+        default=DEFAULT_OUTPUT,
+        help='Output .xlsx path (default: disciplines/industry_contraction_model.xlsx)',
+    )
+    args = parser.parse_args(argv)
+    create_model(output_path=args.output)
+    return 0
 
 
 if __name__ == '__main__':
-    create_model()
+    raise SystemExit(main())

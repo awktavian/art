@@ -33,11 +33,65 @@
   const nodeElements = new Map();
   const linkElements = new Map();
 
+  function escapeHtml(value) {
+    return String(value ?? '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function safeColor(value, fallback = '#818cf8') {
+    if (typeof value !== 'string') return fallback;
+    const trimmed = value.trim();
+    if (/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/.test(trimmed)) return trimmed;
+    if (/^(rgb|rgba|hsl|hsla)\(\s*[0-9.,%\s+-]+\)$/.test(trimmed)) return trimmed;
+    if (/^var\(--[A-Za-z0-9_-]+\)$/.test(trimmed)) return trimmed;
+    if (/^[a-zA-Z]{3,24}$/.test(trimmed)) return trimmed;
+    return fallback;
+  }
+
+  function ownColor(colors, key, fallback = '#6366f1') {
+    if (!colors || typeof colors !== 'object') return fallback;
+    if (typeof key === 'string' && Object.prototype.hasOwnProperty.call(colors, key)) {
+      return safeColor(colors[key], fallback);
+    }
+    return fallback;
+  }
+
+  function safeRect(el) {
+    const r = el && typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+    const width = r && Number.isFinite(r.width) && r.width > 0 ? r.width : 800;
+    const height = r && Number.isFinite(r.height) && r.height > 0 ? r.height : 600;
+    const left = r && Number.isFinite(r.left) ? r.left : 0;
+    const top = r && Number.isFinite(r.top) ? r.top : 0;
+    return { width, height, left, top };
+  }
+
+  function normalizeArchData(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    return {
+      meta: src.meta && typeof src.meta === 'object' ? src.meta : {},
+      packages: Array.isArray(src.packages) ? src.packages : [],
+      apps: Array.isArray(src.apps) ? src.apps : [],
+      packageDeps: Array.isArray(src.packageDeps) ? src.packageDeps : [],
+      packagePositions: src.packagePositions && typeof src.packagePositions === 'object' ? src.packagePositions : {},
+      coreModules: Array.isArray(src.coreModules) ? src.coreModules : [],
+      coreDeps: Array.isArray(src.coreDeps) ? src.coreDeps : [],
+      corePositions: src.corePositions && typeof src.corePositions === 'object' ? src.corePositions : {},
+      colors: src.colors && typeof src.colors === 'object' ? src.colors : {}
+    };
+  }
+
   // Load data
   async function loadData() {
     try {
       const response = await fetch('arch-data.json');
-      data = await response.json();
+      if (!response || !response.ok) {
+        throw new Error(`HTTP ${response ? response.status : 'unknown'}`);
+      }
+      data = normalizeArchData(await response.json());
       init();
     } catch (err) {
       console.error('Failed to load architecture data:', err);
@@ -45,6 +99,7 @@
   }
 
   function init() {
+    if (!svg) return;
     initSVG();
     initEvents();
     renderStats();
@@ -52,7 +107,7 @@
   }
 
   function initSVG() {
-    svgRect = svg.getBoundingClientRect();
+    svgRect = safeRect(svg);
 
     // Clear and setup SVG structure
     svg.innerHTML = '';
@@ -105,16 +160,19 @@
 
   function initEvents() {
     // Zoom controls
-    document.getElementById('zoom-in').addEventListener('click', () => zoom(1.2));
-    document.getElementById('zoom-out').addEventListener('click', () => zoom(0.8));
-    document.getElementById('zoom-reset').addEventListener('click', resetView);
+    const zoomInBtn = document.getElementById('zoom-in');
+    const zoomOutBtn = document.getElementById('zoom-out');
+    const zoomResetBtn = document.getElementById('zoom-reset');
+    if (zoomInBtn) zoomInBtn.addEventListener('click', () => zoom(1.2));
+    if (zoomOutBtn) zoomOutBtn.addEventListener('click', () => zoom(0.8));
+    if (zoomResetBtn) zoomResetBtn.addEventListener('click', resetView);
 
     // Pan
     let isPanning = false;
     let panStart = { x: 0, y: 0 };
 
     svg.addEventListener('mousedown', (e) => {
-      if (e.target === svg || e.target.classList.contains('main-group')) {
+      if (e.target === svg || (e.target && e.target.classList && e.target.classList.contains('main-group'))) {
         isPanning = true;
         panStart = { x: e.clientX - transform.x, y: e.clientY - transform.y };
         svg.style.cursor = 'grabbing';
@@ -153,21 +211,25 @@
     document.querySelectorAll('.nav-btn').forEach(btn => {
       btn.addEventListener('click', () => {
         const view = btn.dataset.view;
-        document.querySelectorAll('.nav-btn').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.nav-btn').forEach(b => {
+          b.classList.remove('active');
+          b.setAttribute('aria-pressed', 'false');
+        });
         btn.classList.add('active');
+        btn.setAttribute('aria-pressed', 'true');
         renderView(view);
       });
     });
 
     // Detail panel
-    detailClose.addEventListener('click', closeDetail);
+    if (detailClose) detailClose.addEventListener('click', closeDetail);
 
     // Resize
     let resizeTimer;
     window.addEventListener('resize', () => {
       clearTimeout(resizeTimer);
       resizeTimer = setTimeout(() => {
-        svgRect = svg.getBoundingClientRect();
+        svgRect = safeRect(svg);
         renderView(currentView);
       }, 200);
     });
@@ -180,9 +242,12 @@
   }
 
   function zoomAt(factor, x, y) {
-    const newK = Math.max(0.3, Math.min(3, transform.k * factor));
-    transform.x = x - (x - transform.x) * (newK / transform.k);
-    transform.y = y - (y - transform.y) * (newK / transform.k);
+    if (!Number.isFinite(factor) || factor <= 0) return;
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+    const prevK = Number.isFinite(transform.k) && transform.k > 0 ? transform.k : 1;
+    const newK = Math.max(0.3, Math.min(3, prevK * factor));
+    transform.x = x - (x - transform.x) * (newK / prevK);
+    transform.y = y - (y - transform.y) * (newK / prevK);
     transform.k = newK;
     applyTransform();
   }
@@ -193,28 +258,31 @@
   }
 
   function applyTransform() {
+    if (!mainGroup) return;
     mainGroup.setAttribute('transform', `translate(${transform.x}, ${transform.y}) scale(${transform.k})`);
   }
 
   function renderStats() {
-    if (!data?.meta) return;
+    if (!stats || !data?.meta) return;
     stats.innerHTML = `
       <div class="stat">
-        <span class="stat-value">${data.meta.packageCount}</span> packages
+        <span class="stat-value">${escapeHtml(data.meta.packageCount ?? 0)}</span> packages
       </div>
       <div class="stat">
-        <span class="stat-value">${data.meta.coreModuleCount}</span> modules
+        <span class="stat-value">${escapeHtml(data.meta.coreModuleCount ?? 0)}</span> modules
       </div>
       <div class="stat">
-        <span class="stat-value">${formatLoc(data.meta.totalLoc)}</span> LOC
+        <span class="stat-value">${escapeHtml(formatLoc(data.meta.totalLoc))}</span> LOC
       </div>
     `;
   }
 
   function formatLoc(loc) {
-    if (loc >= 1000000) return (loc / 1000000).toFixed(1) + 'M';
-    if (loc >= 1000) return Math.round(loc / 1000) + 'K';
-    return loc;
+    const n = Number(loc);
+    if (!Number.isFinite(n) || n < 0) return '0';
+    if (n >= 1000000) return (n / 1000000).toFixed(1) + 'M';
+    if (n >= 1000) return Math.round(n / 1000) + 'K';
+    return String(Math.round(n));
   }
 
   function renderView(view) {
@@ -251,19 +319,21 @@
 
     // Render edges first (behind nodes)
     edges.forEach(edge => {
-      const srcPos = positions[edge.source];
-      const tgtPos = positions[edge.target];
-      if (!srcPos || !tgtPos) return;
+      const srcPos = Object.prototype.hasOwnProperty.call(positions, edge.source) ? positions[edge.source] : null;
+      const tgtPos = Object.prototype.hasOwnProperty.call(positions, edge.target) ? positions[edge.target] : null;
+      if (!srcPos || !tgtPos || !Number.isFinite(srcPos.x) || !Number.isFinite(srcPos.y) || !Number.isFinite(tgtPos.x) || !Number.isFinite(tgtPos.y)) return;
 
       const x1 = srcPos.x * scale + offsetX;
       const y1 = srcPos.y * scale + offsetY;
       const x2 = tgtPos.x * scale + offsetX;
       const y2 = tgtPos.y * scale + offsetY;
+      const edgeCount = Number(edge.count);
+      const strokeWidth = Math.max(1, Math.min(3, Math.sqrt(Number.isFinite(edgeCount) && edgeCount > 0 ? edgeCount : 1) / 2));
 
       const line = createSVG('line', {
         class: 'link',
         x1, y1, x2, y2,
-        'stroke-width': Math.max(1, Math.min(3, Math.sqrt(edge.count) / 2)),
+        'stroke-width': strokeWidth,
         'marker-end': 'url(#arrow)',
         'data-source': edge.source,
         'data-target': edge.target
@@ -275,13 +345,13 @@
 
     // Render nodes
     nodes.forEach(node => {
-      const pos = positions[node.id];
-      if (!pos) return;
+      const pos = Object.prototype.hasOwnProperty.call(positions, node.id) ? positions[node.id] : null;
+      if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y)) return;
 
       const x = pos.x * scale + offsetX;
       const y = pos.y * scale + offsetY;
       const radius = computeRadius(node.loc, 12, 45);
-      const color = colors[node.lang] || colors.mixed || '#6366f1';
+      const color = ownColor(colors, node.lang, ownColor(colors, 'mixed', '#6366f1'));
 
       const group = createSVG('g', {
         class: 'node',
@@ -333,19 +403,21 @@
 
     // Render edges
     edges.forEach(edge => {
-      const srcPos = positions[edge.source];
-      const tgtPos = positions[edge.target];
-      if (!srcPos || !tgtPos) return;
+      const srcPos = Object.prototype.hasOwnProperty.call(positions, edge.source) ? positions[edge.source] : null;
+      const tgtPos = Object.prototype.hasOwnProperty.call(positions, edge.target) ? positions[edge.target] : null;
+      if (!srcPos || !tgtPos || !Number.isFinite(srcPos.x) || !Number.isFinite(srcPos.y) || !Number.isFinite(tgtPos.x) || !Number.isFinite(tgtPos.y)) return;
 
       const x1 = srcPos.x * scale + offsetX;
       const y1 = srcPos.y * scale + offsetY;
       const x2 = tgtPos.x * scale + offsetX;
       const y2 = tgtPos.y * scale + offsetY;
+      const edgeCount = Number(edge.count);
+      const strokeWidth = Math.max(1, Math.min(2, (Number.isFinite(edgeCount) && edgeCount > 0 ? edgeCount : 1) / 5));
 
       const line = createSVG('line', {
         class: 'link',
         x1, y1, x2, y2,
-        'stroke-width': Math.max(1, Math.min(2, edge.count / 5)),
+        'stroke-width': strokeWidth,
         'marker-end': 'url(#arrow)',
         'data-source': edge.source,
         'data-target': edge.target
@@ -357,8 +429,8 @@
 
     // Render nodes
     nodes.forEach(node => {
-      const pos = positions[node.id];
-      if (!pos) return;
+      const pos = Object.prototype.hasOwnProperty.call(positions, node.id) ? positions[node.id] : null;
+      if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y)) return;
 
       const x = pos.x * scale + offsetX;
       const y = pos.y * scale + offsetY;
@@ -505,61 +577,82 @@
   }
 
   function computeScale(positions, width, height, padding) {
+    const safeW = Number.isFinite(width) && width > 0 ? width : 1;
+    const safeH = Number.isFinite(height) && height > 0 ? height : 1;
+    const rawPad = Number.isFinite(padding) && padding >= 0 ? padding : 0;
+    const effPadX = Math.min(rawPad, Math.max(0, (safeW - 1) / 2));
+    const effPadY = Math.min(rawPad, Math.max(0, (safeH - 1) / 2));
+
     let minX = Infinity, maxX = -Infinity;
     let minY = Infinity, maxY = -Infinity;
+    let count = 0;
 
-    for (const pos of Object.values(positions)) {
-      if (pos.x < minX) minX = pos.x;
-      if (pos.x > maxX) maxX = pos.x;
-      if (pos.y < minY) minY = pos.y;
-      if (pos.y > maxY) maxY = pos.y;
+    if (positions && typeof positions === 'object') {
+      for (const pos of Object.values(positions)) {
+        if (!pos || !Number.isFinite(pos.x) || !Number.isFinite(pos.y)) continue;
+        if (pos.x < minX) minX = pos.x;
+        if (pos.x > maxX) maxX = pos.x;
+        if (pos.y < minY) minY = pos.y;
+        if (pos.y > maxY) maxY = pos.y;
+        count++;
+      }
     }
 
-    const dataWidth = maxX - minX || 1;
-    const dataHeight = maxY - minY || 1;
+    if (count === 0) {
+      return { scale: 1, offsetX: safeW / 2, offsetY: safeH / 2 };
+    }
 
-    const scaleX = (width - padding * 2) / dataWidth;
-    const scaleY = (height - padding * 2) / dataHeight;
-    const scale = Math.min(scaleX, scaleY);
+    const dataWidth = Math.max(1, maxX - minX);
+    const dataHeight = Math.max(1, maxY - minY);
+    const availW = Math.max(1, safeW - effPadX * 2);
+    const availH = Math.max(1, safeH - effPadY * 2);
 
-    const offsetX = padding - minX * scale + (width - padding * 2 - dataWidth * scale) / 2;
-    const offsetY = padding - minY * scale + (height - padding * 2 - dataHeight * scale) / 2;
+    const scaleX = availW / dataWidth;
+    const scaleY = availH / dataHeight;
+    const scale = Math.max(1e-4, Math.min(scaleX, scaleY));
+
+    const offsetX = effPadX - minX * scale + (availW - dataWidth * scale) / 2;
+    const offsetY = effPadY - minY * scale + (availH - dataHeight * scale) / 2;
 
     return { scale, offsetX, offsetY };
   }
 
   function computeRadius(loc, min, max) {
-    if (!loc) return min;
+    const n = Number(loc);
+    if (!Number.isFinite(n) || n <= 0) return min;
     // Log scale for better distribution
-    const logLoc = Math.log10(loc + 1);
+    const logLoc = Math.log10(n + 1);
     const normalized = (logLoc - 2) / 4; // Assume loc ranges from 100 to 1M
     return Math.max(min, Math.min(max, min + (max - min) * normalized));
   }
 
   function formatName(name) {
+    const str = String(name ?? '');
     // Don't strip if it would leave nothing
-    let formatted = name
+    const formatted = str
       .replace(/^kagami[_-]/, '')  // Only strip "kagami_" or "kagami-", not "kagami" itself
       .replace(/^app[_-]/, '')
       .replace(/-/g, '_');
-    return formatted || name;  // Fallback to original if empty
+    return formatted || str;  // Fallback to original if empty
   }
 
   function renderComponentList(nodes, colors) {
+    if (!componentList) return;
     componentList.innerHTML = '';
 
     // Sort by LOC descending
     const sorted = [...nodes].sort((a, b) => (b.loc || 0) - (a.loc || 0));
 
     sorted.forEach(node => {
-      const color = colors[node.lang] || colors.python || '#818cf8';
+      const color = ownColor(colors, node.lang, ownColor(colors, 'python', '#818cf8'));
       const item = document.createElement('div');
       item.className = 'component-item';
       item.dataset.id = node.id;
+      const metaText = node.loc ? formatLoc(node.loc) : (node.files ?? '');
       item.innerHTML = `
-        <span class="component-dot" style="background: ${color}"></span>
-        <span class="component-name">${formatName(node.name)}</span>
-        <span class="component-meta">${node.loc ? formatLoc(node.loc) : node.files || ''}</span>
+        <span class="component-dot" style="background: ${escapeHtml(color)}"></span>
+        <span class="component-name">${escapeHtml(formatName(node.name))}</span>
+        <span class="component-meta">${escapeHtml(metaText)}</span>
       `;
 
       item.addEventListener('click', () => {
@@ -574,13 +667,16 @@
   }
 
   function renderLegend(colors) {
+    if (!legend || !colors || typeof colors !== 'object') return;
     legend.innerHTML = '';
-    for (const [name, color] of Object.entries(colors)) {
+    for (const [name, rawColor] of Object.entries(colors)) {
+      const color = safeColor(rawColor, '#818cf8');
+      const label = name ? name.charAt(0).toUpperCase() + name.slice(1) : '';
       const item = document.createElement('div');
       item.className = 'legend-item';
       item.innerHTML = `
-        <span class="legend-dot" style="background: ${color}"></span>
-        <span>${name.charAt(0).toUpperCase() + name.slice(1)}</span>
+        <span class="legend-dot" style="background: ${escapeHtml(color)}"></span>
+        <span>${escapeHtml(label)}</span>
       `;
       legend.appendChild(item);
     }
@@ -591,11 +687,13 @@
     if (!el) return;
 
     const transform_attr = el.getAttribute('transform');
+    if (typeof transform_attr !== 'string') return;
     const match = transform_attr.match(/translate\(([^,]+),\s*([^)]+)\)/);
     if (!match) return;
 
     const x = parseFloat(match[1]);
     const y = parseFloat(match[2]);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return;
 
     transform.x = svgRect.width / 2 - x * transform.k;
     transform.y = svgRect.height / 2 - y * transform.k;
@@ -604,46 +702,59 @@
 
   // Tooltip
   function showTooltip(e, node) {
+    if (!tooltip || !node) return;
     let statsHtml = '';
     if (node.loc) {
       statsHtml = `
         <div class="tooltip-stats">
-          <div class="tooltip-stat"><strong>${formatLoc(node.loc)}</strong> LOC</div>
-          ${node.files ? `<div class="tooltip-stat"><strong>${node.files}</strong> files</div>` : ''}
+          <div class="tooltip-stat"><strong>${escapeHtml(formatLoc(node.loc))}</strong> LOC</div>
+          ${node.files ? `<div class="tooltip-stat"><strong>${escapeHtml(node.files)}</strong> files</div>` : ''}
         </div>
       `;
     }
 
     tooltip.innerHTML = `
-      <div class="tooltip-title">${node.name}</div>
-      ${node.description ? `<div class="tooltip-desc">${node.description}</div>` : ''}
+      <div class="tooltip-title">${escapeHtml(node.name)}</div>
+      ${node.description ? `<div class="tooltip-desc">${escapeHtml(node.description)}</div>` : ''}
       ${statsHtml}
     `;
 
     // Position
-    let left = e.clientX + 12;
-    let top = e.clientY + 12;
+    const clientX = e && Number.isFinite(e.clientX) ? e.clientX : 0;
+    const clientY = e && Number.isFinite(e.clientY) ? e.clientY : 0;
+    const rect = typeof tooltip.getBoundingClientRect === 'function' ? tooltip.getBoundingClientRect() : null;
+    const tipW = rect && Number.isFinite(rect.width) && rect.width > 0 ? rect.width : 300;
+    const tipH = rect && Number.isFinite(rect.height) && rect.height > 0 ? rect.height : 100;
+    const maxLeft = Math.max(8, (window.innerWidth || 800) - tipW - 8);
+    const maxTop = Math.max(8, (window.innerHeight || 600) - tipH - 8);
 
-    // Keep in viewport
-    const rect = tooltip.getBoundingClientRect();
-    if (left + 300 > window.innerWidth) {
-      left = e.clientX - 312;
+    let left = clientX + 12;
+    let top = clientY + 12;
+
+    if (left > maxLeft) {
+      left = clientX - tipW - 12;
     }
-    if (top + 100 > window.innerHeight) {
-      top = e.clientY - 112;
+    if (top > maxTop) {
+      top = clientY - tipH - 12;
     }
+    left = Math.max(8, Math.min(maxLeft, left));
+    top = Math.max(8, Math.min(maxTop, top));
 
     tooltip.style.left = left + 'px';
     tooltip.style.top = top + 'px';
+    tooltip.setAttribute('aria-hidden', 'false');
     tooltip.classList.add('visible');
   }
 
   function hideTooltip() {
+    if (!tooltip) return;
     tooltip.classList.remove('visible');
+    tooltip.setAttribute('aria-hidden', 'true');
   }
 
   // Selection
   function selectNode(node) {
+    if (!node) return;
     selectedNode = node;
 
     // Update visual selection
@@ -671,7 +782,8 @@
   }
 
   function showDetail(node) {
-    detailTitle.textContent = node.name;
+    if (!detailPanel || !detailContent || !node) return;
+    if (detailTitle) detailTitle.textContent = String(node.name ?? '');
 
     // Find dependencies
     const deps = currentView === 'packages' ? data.packageDeps : data.coreDeps;
@@ -682,7 +794,7 @@
       ${node.description ? `
         <div class="detail-section">
           <div class="detail-section-title">Description</div>
-          <div class="detail-description">${node.description}</div>
+          <div class="detail-description">${escapeHtml(node.description)}</div>
         </div>
       ` : ''}
 
@@ -692,25 +804,25 @@
           ${node.loc ? `
             <div class="detail-stat">
               <div class="detail-stat-label">Lines of Code</div>
-              <div class="detail-stat-value">${formatLoc(node.loc)}</div>
+              <div class="detail-stat-value">${escapeHtml(formatLoc(node.loc))}</div>
             </div>
           ` : ''}
           ${node.files ? `
             <div class="detail-stat">
               <div class="detail-stat-label">Files</div>
-              <div class="detail-stat-value">${node.files}</div>
+              <div class="detail-stat-value">${escapeHtml(node.files)}</div>
             </div>
           ` : ''}
           ${node.modules ? `
             <div class="detail-stat">
               <div class="detail-stat-label">Modules</div>
-              <div class="detail-stat-value">${node.modules}</div>
+              <div class="detail-stat-value">${escapeHtml(node.modules)}</div>
             </div>
           ` : ''}
           ${node.lang ? `
             <div class="detail-stat">
               <div class="detail-stat-label">Language</div>
-              <div class="detail-stat-value">${node.lang}</div>
+              <div class="detail-stat-value">${escapeHtml(node.lang)}</div>
             </div>
           ` : ''}
         </div>
@@ -721,10 +833,10 @@
           <div class="detail-section-title">Depends On (${outgoing.length})</div>
           <div class="detail-deps">
             ${outgoing.map(d => `
-              <div class="detail-dep" data-id="${d.target}">
+              <div class="detail-dep" data-id="${escapeHtml(d.target)}">
                 <span class="detail-dep-arrow">→</span>
-                <span class="detail-dep-name">${formatName(d.target)}</span>
-                <span class="detail-dep-count">${d.count} refs</span>
+                <span class="detail-dep-name">${escapeHtml(formatName(d.target))}</span>
+                <span class="detail-dep-count">${escapeHtml(d.count ?? 0)} refs</span>
               </div>
             `).join('')}
           </div>
@@ -736,10 +848,10 @@
           <div class="detail-section-title">Used By (${incoming.length})</div>
           <div class="detail-deps">
             ${incoming.map(d => `
-              <div class="detail-dep" data-id="${d.source}">
+              <div class="detail-dep" data-id="${escapeHtml(d.source)}">
                 <span class="detail-dep-arrow">←</span>
-                <span class="detail-dep-name">${formatName(d.source)}</span>
-                <span class="detail-dep-count">${d.count} refs</span>
+                <span class="detail-dep-name">${escapeHtml(formatName(d.source))}</span>
+                <span class="detail-dep-count">${escapeHtml(d.count ?? 0)} refs</span>
               </div>
             `).join('')}
           </div>
@@ -766,12 +878,27 @@
   }
 
   function closeDetail() {
-    detailPanel.classList.remove('open');
+    if (detailPanel) detailPanel.classList.remove('open');
     selectedNode = null;
     document.querySelectorAll('.node').forEach(n => n.classList.remove('selected'));
     document.querySelectorAll('.link').forEach(l => l.classList.remove('highlighted'));
     document.querySelectorAll('.component-item').forEach(i => i.classList.remove('active'));
   }
+
+  window.__kagamiArchApp = {
+    escapeHtml,
+    safeColor,
+    computeScale,
+    computeRadius,
+    formatLoc,
+    formatName,
+    zoomAt,
+    showTooltip,
+    showDetail,
+    renderComponentList,
+    renderLegend,
+    renderStats
+  };
 
   // Initialize
   loadData();
