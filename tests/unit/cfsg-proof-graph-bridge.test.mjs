@@ -17,7 +17,7 @@
  *      is refused rather than relabelled.
  *   3. CONSUMABILITY. The triple (receipt, graph, layout) must pass every refusal
  *      leg of the two gates the Hub's own read runs — `assertHubReceiptConsistent`
- *      (15 throw sites) and `assertHubMountable` (10) — with a negative control
+ *      (15 throw sites) and `assertHubMountable` (11) — with a negative control
  *      that proves each leg FIRES. A green gate with no negative control is not a
  *      verified gate; it is an unexercised branch. (This is the exact class of
  *      hole recorded in `apps/hub/lib/proof-artifacts-cache.ts:196-203`: the hub
@@ -839,6 +839,14 @@ const MOUNT_CONTROLS = [
     args: ({ graph, layout }) => [graphWith(graph, { totals: { ...graph.totals, decls: 9999 } }), layout],
   },
   {
+    leg: `proof graph node ${ANY} has no stable ID`,
+    why: "upstream tools/graph-layout/src/index.ts:141 rejects empty or missing node IDs before deduping",
+    args: ({ graph, layout }) => [
+      graphWith(graph, { nodes: patchedAt(graph.nodes, 0, { id: "" }) }),
+      layout,
+    ],
+  },
+  {
     leg: "proof graph contains duplicate node IDs",
     why: "two rows minting one id — the thing the identity law exists to prevent",
     args: ({ graph, layout }) => [
@@ -1027,10 +1035,11 @@ test("receipt gate: every refusal leg has an isolated negative control that fire
 test("the control tables cover the gates' real legs, and name no leg that is gone", () => {
   const mount = refusalLegs("assertHubMountable");
   const receipt = refusalLegs("assertHubReceiptConsistent");
-  // Site counts, measured from the source on 2026-11-10. A new guard with a new
-  // sentence is caught by the set checks below; a new guard that REUSES an
-  // existing sentence is caught only here, which is why the counts are pinned.
-  assert.equal(mount.length, 10, "assertHubMountable throw sites");
+  // Site counts, matching upstream tools/graph-layout/src/index.ts (11) and
+  // apps/hub/lib/proof-artifacts-cache.ts (15). A new guard with a new sentence
+  // is caught by the set checks below; a new guard that REUSES an existing
+  // sentence is caught only here, which is why the counts are pinned.
+  assert.equal(mount.length, 11, "assertHubMountable throw sites");
   assert.equal(receipt.length, 15, "assertHubReceiptConsistent throw sites");
   for (const [name, legs, controls] of [
     ["assertHubMountable", mount, MOUNT_CONTROLS],
@@ -1099,9 +1108,258 @@ test("normalizeSourceFile: each shape that would mount a wrong path is refused b
   }
   assert.throws(() => normalizeSourceFile(undefined), /no stable project-relative source file/);
   assert.throws(() => normalizeSourceFile(null), /no stable project-relative source file/);
-  // The identity law's own two name guards, which are not path legs.
-  assert.throws(() => nodeIdentityBase({ waddle: "cfsg", file: "A/B.lean", fqn: "  " }), /no FQN identity/);
-  assert.throws(() => nodeIdentityBase({ waddle: " ", file: "A/B.lean", fqn: "A.b" }), /no waddle identity/);
+  // The identity law's own two name guards, which are not path legs — including
+  // non-string / missing values so type confusion never leaks a raw TypeError.
+  for (const bad of ["", "  ", null, undefined, 42, {}]) {
+    assert.throws(() => nodeIdentityBase({ waddle: "cfsg", file: "A/B.lean", fqn: bad }), /no FQN identity/);
+    assert.throws(() => nodeIdentityBase({ waddle: bad, file: "A/B.lean", fqn: "A.b" }), /no waddle identity/);
+  }
+  assert.throws(() => nodeIdentityBase(), /no waddle identity/);
+});
+
+test("row digest canonicalJson omits undefined properties and never collides [undefined] with []", () => {
+  const withUndefProp = structuredClone(CENSUS);
+  withUndefProp.exec_leg.sample[0].extra = undefined;
+  const base = buildCertificateGraph(CENSUS, { ledger: LEDGER });
+  const propVariant = buildCertificateGraph(withUndefProp, { ledger: LEDGER });
+  assert.equal(
+    propVariant.graph.nodes[0].sha256,
+    base.graph.nodes[0].sha256,
+    "undefined object keys must omit identically to JSON.stringify",
+  );
+
+  const emptyArr = structuredClone(CENSUS);
+  emptyArr.exec_leg.sample[0].name_attempts = [];
+  const undefArr = structuredClone(CENSUS);
+  undefArr.exec_leg.sample[0].name_attempts = [undefined];
+  const nullArr = structuredClone(CENSUS);
+  nullArr.exec_leg.sample[0].name_attempts = [null];
+  const gEmpty = buildCertificateGraph(emptyArr, { ledger: LEDGER }).graph.nodes[0].sha256;
+  const gUndef = buildCertificateGraph(undefArr, { ledger: LEDGER }).graph.nodes[0].sha256;
+  const gNull = buildCertificateGraph(nullArr, { ledger: LEDGER }).graph.nodes[0].sha256;
+  assert.notEqual(gUndef, gEmpty, "[undefined] must not hash identically to []");
+  assert.equal(gUndef, gNull, "undefined array elements must encode as null like JSON.stringify");
+});
+
+test("certification accounting separates rowsRefused from edgesRefused", () => {
+  const { graph, refusals } = buildCertificateGraph(CENSUS, {
+    ledger: [
+      ...LEDGER,
+      { from: FORALL_OF_BLOCKS.decl, to: "Nat.not_in_corpus", file: FORALL_OF_BLOCKS.path, line: 10 },
+      { from: INVARIANT_B_IFF.decl, to: MEMBERS.decl, file: INVARIANT_B_IFF.path, line: 0 },
+    ],
+  });
+  assert.equal(graph.certification.rowsSeen, 13);
+  assert.equal(graph.certification.rowsMounted, 11);
+  assert.equal(graph.certification.rowsRefused, 2);
+  assert.equal(graph.certification.edgesRefused, 2);
+  assert.equal(
+    graph.certification.rowsMounted + graph.certification.rowsRefused,
+    graph.certification.rowsSeen,
+  );
+  assert.equal(graph.certification.rowsRefused + graph.certification.edgesRefused, refusals.length);
+});
+
+test("census-level gates refuse missing schema, failed controls, and invalid options", () => {
+  for (const badSchema of [undefined, null, "", "kagami.cfsg-axiom-census.v2"]) {
+    const mutated = structuredClone(CENSUS);
+    if (badSchema === undefined) delete mutated.schema;
+    else mutated.schema = badSchema;
+    assert.throws(() => buildCertificateGraph(mutated), /unrecognized census schema/);
+  }
+  assert.throws(() => buildCertificateGraph([]), /certificate census is missing/);
+
+  const controlsFalse = structuredClone(CENSUS);
+  controlsFalse.controls.holds = false;
+  assert.throws(() => buildCertificateGraph(controlsFalse), /census whose controls failed/);
+
+  const controlRowFalse = structuredClone(CENSUS);
+  controlRowFalse.controls.rows[0].holds = false;
+  assert.throws(() => buildCertificateGraph(controlRowFalse), /census whose controls failed/);
+
+  assert.throws(() => buildCertificateGraph(CENSUS, { ledger: "not-an-array" }), /ledger must be an array/);
+  for (const badSize of [0, -10, Number.NaN, Number.POSITIVE_INFINITY, "1000"]) {
+    assert.throws(() => buildCertificateGraph(CENSUS, { size: badSize }), /layout size must be a positive finite number/);
+  }
+  for (const badWaddle of ["", "   ", 123]) {
+    assert.throws(() => buildCertificateGraph(CENSUS, { waddle: badWaddle }), /no waddle identity/);
+  }
+});
+
+test("row-level evidence gates refuse PROBE_FAILED/ABSENT, malformed axioms, and verdict/axiom contradictions", () => {
+  const rowRefusals = (extraRow) => {
+    const mutated = structuredClone(CENSUS);
+    mutated.exec_leg.sample.push(extraRow);
+    return buildCertificateGraph(mutated, { ledger: LEDGER }).refusals.filter(
+      (r) => r.code !== "probe_rc_nonzero",
+    );
+  };
+
+  for (const verdict of ["PROBE_FAILED", "ABSENT"]) {
+    const refs = rowRefusals({
+      axioms: [],
+      blob: null,
+      decl: `CFSG.Synthetic.${verdict}`,
+      path: "CFSG/Synthetic/Bad.lean",
+      rc: 0,
+      verdict,
+      wall_s: 0.1,
+    });
+    assert.deepEqual(refs.map((r) => r.code), ["probe_verdict_not_mountable"]);
+  }
+
+  for (const badAxioms of [undefined, null, "propext", [42], [""], ["  "]]) {
+    const refs = rowRefusals({
+      axioms: badAxioms,
+      blob: null,
+      decl: "CFSG.Synthetic.BadAxioms",
+      path: "CFSG/Synthetic/Bad.lean",
+      rc: 0,
+      verdict: "AXIOM_FREE",
+      wall_s: 0.1,
+    });
+    assert.deepEqual(refs.map((r) => r.code), ["row_has_invalid_axioms"]);
+  }
+
+  const contradictions = [
+    { verdict: "AXIOM_FREE", axioms: ["propext"] },
+    { verdict: "CORE_THREE", axioms: [] },
+    { verdict: "CORE_THREE", axioms: ["sorryAx"] },
+    { verdict: "CORE_THREE", axioms: ["propext", "CFSG.customAx"] },
+    { verdict: "DEPENDENT", axioms: [] },
+    { verdict: "DEPENDENT", axioms: ["propext"] },
+    { verdict: "DEPENDENT", axioms: ["sorryAx"] },
+    { verdict: "UNSOUND", axioms: [] },
+    { verdict: "UNSOUND", axioms: ["propext"] },
+  ];
+  for (const pair of contradictions) {
+    const refs = rowRefusals({
+      axioms: pair.axioms,
+      blob: null,
+      decl: "CFSG.Synthetic.Mismatch",
+      path: "CFSG/Synthetic/Bad.lean",
+      rc: 0,
+      verdict: pair.verdict,
+      wall_s: 0.1,
+    });
+    assert.deepEqual(
+      refs.map((r) => r.code),
+      ["verdict_axiom_mismatch"],
+      `${pair.verdict} with ${JSON.stringify(pair.axioms)} must be refused`,
+    );
+  }
+
+  // Positive control: a consistent DEPENDENT row with a non-core axiom mounts
+  // with trimmed, deduplicated, sorted axioms and sorry=false.
+  const withDep = structuredClone(CENSUS);
+  withDep.exec_leg.sample.push({
+    axioms: [" CFSG.customAx ", "propext", "CFSG.customAx"],
+    blob: null,
+    decl: "  CFSG.Synthetic.Dep  ",
+    path: "CFSG/Synthetic/Dep.lean",
+    rc: 0,
+    verdict: "DEPENDENT",
+    wall_s: 0.2,
+  });
+  const built = buildCertificateGraph(withDep, { waddle: "  cfsg  ", ledger: LEDGER });
+  const depNode = built.graph.nodes.find((n) => n.fqn === "CFSG.Synthetic.Dep");
+  assert.ok(depNode);
+  assert.equal(depNode.waddle, "cfsg");
+  assert.equal(depNode.sorry, false);
+  assert.deepEqual(depNode.axiomsUsed, ["CFSG.customAx", "propext"]);
+});
+
+test("ledger hygiene refuses invalid cite paths, self-loops, and duplicate edges while deduping deps", () => {
+  const extraRefusals = (ledger) =>
+    buildCertificateGraph(CENSUS, { ledger }).refusals.filter((r) => r.code !== "probe_rc_nonzero");
+
+  for (const badFile of ["", "   ", "/abs/LQ4Fin.lean", "../LQ4Fin.lean", "."]) {
+    assert.deepEqual(
+      extraRefusals([{ from: INVARIANT_B_IFF.decl, to: MEMBERS.decl, file: badFile, line: 79 }]).map((r) => r.code),
+      ["reference_needs_a_cite"],
+      `ref.file=${JSON.stringify(badFile)} must be refused even for a unique FQN`,
+    );
+  }
+
+  assert.deepEqual(
+    extraRefusals([{ from: MEMBERS.decl, to: MEMBERS.decl, file: MEMBERS.path, line: 42 }]).map((r) => r.code),
+    ["self_reference"],
+  );
+
+  // Duplicate (from, to, kind) is refused; a second distinct edge kind mounts cleanly
+  // while keeping node.deps deduplicated.
+  const multi = buildCertificateGraph(CENSUS, {
+    ledger: [
+      { from: ` ${INVARIANT_B_IFF.decl} `, to: ` ${MEMBERS.decl} `, file: `./${INVARIANT_B_IFF.path}`, line: 79, kind: "uses" },
+      { from: INVARIANT_B_IFF.decl, to: MEMBERS.decl, file: INVARIANT_B_IFF.path, line: 80, kind: "uses" },
+      { from: INVARIANT_B_IFF.decl, to: MEMBERS.decl, file: INVARIANT_B_IFF.path, line: 81, kind: "proves" },
+    ],
+  });
+  assert.equal(multi.graph.edges.length, 2);
+  assert.equal(multi.graph.edges[0].resolutionReason, `certificate ledger cite ${INVARIANT_B_IFF.path}:79`);
+  assert.deepEqual(
+    multi.refusals.filter((r) => r.code !== "probe_rc_nonzero").map((r) => r.code),
+    ["duplicate_ledger_reference"],
+  );
+  const src = multi.graph.nodes.find((n) => n.fqn === INVARIANT_B_IFF.decl);
+  assert.deepEqual(src.deps, [MEMBERS.decl]);
+});
+
+test("assertHubMountable indexes resolved edges separately from unresolved ones and handles null layout maps", () => {
+  const { graph, layout } = mounted();
+  const withPrecedingUnresolved = graphWith(graph, {
+    edges: [
+      { from: "ghost::ghost::ghost", to: "ghost::ghost::ghost", kind: "imports", resolution: "unresolved" },
+      { ...graph.edges[0], to: "ghost::ghost::ghost" },
+    ],
+  });
+  assert.throws(
+    () => assertHubMountable(withPrecedingUnresolved, layout),
+    /^Error: resolved edge 0 references a missing node ID$|^resolved edge 0 references a missing node ID$/,
+  );
+  assert.throws(
+    () => assertHubMountable(graph, { ...layout, positions: null }),
+    /layout position keys do not exactly match graph node IDs/,
+  );
+  assert.throws(
+    () => assertHubMountable(graph, { ...layout, pagerank: undefined }),
+    /layout PageRank keys do not exactly match graph node IDs/,
+  );
+});
+
+test("buildCompletionReceipt propagates layout fields faithfully and handles missing certification", () => {
+  const { graph, layout } = mounted();
+  const out = serializeCertificateGraph(graph, layout);
+  const tamperedLayout = {
+    ...JSON.parse(out.layoutText),
+    nodeCount: 999,
+    resolvedEdgeCount: 77,
+    sourceGraphSha256: "f".repeat(64),
+  };
+  const receiptFromTampered = buildCompletionReceipt(graph, tamperedLayout, {
+    graphSha256: out.graphSha256,
+    layoutSha256: out.layoutSha256,
+  });
+  assert.equal(receiptFromTampered.layout.nodes, 999);
+  assert.equal(receiptFromTampered.layout.resolvedEdges, 77);
+  assert.equal(receiptFromTampered.layout.sourceGraphSha256, "f".repeat(64));
+
+  const withoutCert = { ...graph };
+  delete withoutCert.certification;
+  const receiptNoCert = buildCompletionReceipt(withoutCert, JSON.parse(out.layoutText), {
+    graphSha256: out.graphSha256,
+    layoutSha256: out.layoutSha256,
+  });
+  assert.equal(receiptNoCert.repositoryCommit, null);
+
+  assert.throws(
+    () =>
+      assertHubReceiptConsistent(out.receipt, { ...graph, nodes: null }, JSON.parse(out.layoutText), {
+        graphSha256: out.graphSha256,
+        layoutSha256: out.layoutSha256,
+      }),
+    /proof artifact counts do not match the completion receipt/,
+  );
 });
 
 test("the receipt is built by buildCompletionReceipt, and names the commit it was read at", () => {

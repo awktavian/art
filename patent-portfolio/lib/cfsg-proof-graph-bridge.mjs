@@ -169,9 +169,9 @@ export function normalizeSourceFile(file) {
 }
 
 /** Port of `nodeIdentityBase` — `waddle::file::fqn`, each component encoded. */
-export function nodeIdentityBase({ waddle, file, fqn }) {
-  if (!String(waddle ?? "").trim()) throw new Error("declaration has no waddle identity");
-  if (!String(fqn ?? "").trim()) throw new Error("declaration has no FQN identity");
+export function nodeIdentityBase({ waddle, file, fqn } = {}) {
+  if (typeof waddle !== "string" || !waddle.trim()) throw new Error("declaration has no waddle identity");
+  if (typeof fqn !== "string" || !fqn.trim()) throw new Error("declaration has no FQN identity");
   return [waddle.trim(), normalizeSourceFile(file), fqn.trim()]
     .map(encodeIdentityComponent)
     .join("::");
@@ -251,9 +251,20 @@ export function normalizeEdgeKind(kind) {
 
 function canonicalJson(value) {
   if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  const keys = Object.keys(value).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(",")}}`;
+  if (Array.isArray(value)) {
+    return `[${value
+      .map((item) => {
+        const encoded = canonicalJson(item);
+        return encoded === undefined ? "null" : encoded;
+      })
+      .join(",")}]`;
+  }
+  const parts = [];
+  for (const k of Object.keys(value).sort()) {
+    const encoded = canonicalJson(value[k]);
+    if (encoded !== undefined) parts.push(`${JSON.stringify(k)}:${encoded}`);
+  }
+  return `{${parts.join(",")}}`;
 }
 
 function sha256(text) {
@@ -389,6 +400,22 @@ export const CENSUS_VERDICTS = Object.freeze([
 ]);
 
 const CORE_THREE = new Set(["propext", "Classical.choice", "Quot.sound"]);
+const NON_MOUNTABLE_VERDICTS = new Set(["PROBE_FAILED", "ABSENT"]);
+
+function verdictMatchesAxioms(verdict, axioms) {
+  switch (verdict) {
+    case "AXIOM_FREE":
+      return axioms.length === 0;
+    case "CORE_THREE":
+      return axioms.length > 0 && axioms.every((a) => CORE_THREE.has(a));
+    case "DEPENDENT":
+      return axioms.length > 0 && !axioms.includes("sorryAx") && axioms.some((a) => !CORE_THREE.has(a));
+    case "UNSOUND":
+      return axioms.length > 0 && axioms.some((a) => !CORE_THREE.has(a));
+    default:
+      return false;
+  }
+}
 
 /**
  * Mount CFSG certificate rows into the Hub proof-graph schema.
@@ -403,14 +430,32 @@ const CORE_THREE = new Set(["propext", "Classical.choice", "Quot.sound"]);
  * @returns {{graph: object, layout: object, refusals: Array<{code:string,reason:string,subject:string}>}}
  */
 export function buildCertificateGraph(census, options = {}) {
-  const waddle = options.waddle ?? "cfsg";
+  const rawWaddle = options.waddle ?? "cfsg";
+  if (typeof rawWaddle !== "string" || !rawWaddle.trim()) {
+    throw new Error("declaration has no waddle identity");
+  }
+  const waddle = rawWaddle.trim();
   const ledger = options.ledger ?? [];
+  if (!Array.isArray(ledger)) throw new Error("certificate ledger must be an array");
+  const size = options.size ?? 1000;
+  if (typeof size !== "number" || !Number.isFinite(size) || size <= 0) {
+    throw new Error(`layout size must be a positive finite number, got ${JSON.stringify(size)}`);
+  }
   const refusals = [];
   const refuse = (code, reason, subject) => refusals.push({ code, reason, subject });
 
-  if (!census || typeof census !== "object") throw new Error("certificate census is missing");
-  if (census.schema && census.schema !== CENSUS_SCHEMA) {
+  if (!census || typeof census !== "object" || Array.isArray(census)) {
+    throw new Error("certificate census is missing");
+  }
+  if (census.schema !== CENSUS_SCHEMA) {
     throw new Error(`unrecognized census schema ${JSON.stringify(census.schema)}; this bridge reads ${CENSUS_SCHEMA} only`);
+  }
+  if (
+    census.controls &&
+    (census.controls.holds === false ||
+      (Array.isArray(census.controls.rows) && census.controls.rows.some((r) => r?.holds === false)))
+  ) {
+    throw new Error("refusing to mount census whose controls failed");
   }
   const rows = census?.exec_leg?.sample;
   if (!Array.isArray(rows)) throw new Error("census has no exec_leg sample array");
@@ -428,25 +473,52 @@ export function buildCertificateGraph(census, options = {}) {
       refuse("row_has_no_declaration_name", "an exec_leg row with no `decl` cannot become a node; identity needs an FQN", JSON.stringify(row?.path ?? null));
       continue;
     }
+    const fqn = row.decl.trim();
     if (row.rc !== 0) {
       refuse(
         "probe_rc_nonzero",
         "the probe exited non-zero, so no verdict on this row is executor-accepted; mounting it would inherit a claim the census could not confirm",
-        row.decl,
+        fqn,
       );
       continue;
     }
     if (typeof row.path !== "string" || !row.path.trim()) {
-      refuse("row_has_no_source_path", "an exec_leg row with no `path` has no project-relative source file", row.decl);
+      refuse("row_has_no_source_path", "an exec_leg row with no `path` has no project-relative source file", fqn);
       continue;
     }
     if (!CENSUS_VERDICTS.includes(row.verdict)) {
-      refuse("unknown_verdict_word", `verdict ${JSON.stringify(row.verdict)} is outside the census's own vocabulary`, row.decl);
+      refuse("unknown_verdict_word", `verdict ${JSON.stringify(row.verdict)} is outside the census's own vocabulary`, fqn);
       continue;
     }
-    seeds.push({ waddle, file: row.path, fqn: row.decl, line: 0 });
-    rowByIndex.push(row);
+    if (NON_MOUNTABLE_VERDICTS.has(row.verdict)) {
+      refuse(
+        "probe_verdict_not_mountable",
+        `verdict ${JSON.stringify(row.verdict)} records a failed or absent probe, not a measured declaration; mounting it would invent a clean node`,
+        fqn,
+      );
+      continue;
+    }
+    if (!Array.isArray(row.axioms) || row.axioms.some((a) => typeof a !== "string" || !a.trim())) {
+      refuse(
+        "row_has_invalid_axioms",
+        "an exec_leg row without an array of non-empty axiom strings cannot be mounted; missing axioms must never default to empty",
+        fqn,
+      );
+      continue;
+    }
+    const axioms = [...new Set(row.axioms.map((a) => a.trim()))].sort();
+    if (!verdictMatchesAxioms(row.verdict, axioms)) {
+      refuse(
+        "verdict_axiom_mismatch",
+        `verdict ${JSON.stringify(row.verdict)} contradicts reported axioms ${JSON.stringify(axioms)}`,
+        fqn,
+      );
+      continue;
+    }
+    seeds.push({ waddle, file: row.path, fqn, line: 0 });
+    rowByIndex.push({ row, axioms });
   }
+  const rowsRefused = refusals.length;
   if (seeds.length === 0) {
     throw new Error("refusing to build an empty certificate graph: no exec_leg row survived the mount gates");
   }
@@ -465,12 +537,10 @@ export function buildCertificateGraph(census, options = {}) {
     else indicesByFqn.set(seed.fqn, [index]);
   });
 
-  const axiomsOf = (row) => (Array.isArray(row.axioms) ? [...row.axioms].sort() : []);
-  const isSorry = (row) => row.verdict === "UNSOUND" || axiomsOf(row).includes("sorryAx");
+  const isSorry = (row, axioms) => row.verdict === "UNSOUND" || axioms.includes("sorryAx");
 
   const nodes = seeds.map((seed, index) => {
-    const row = rowByIndex[index];
-    const axioms = axiomsOf(row);
+    const { row, axioms } = rowByIndex[index];
     return {
       fqn: seed.fqn,
       // The census reports no Lean declaration kind. `"certificate"` is outside
@@ -485,7 +555,7 @@ export function buildCertificateGraph(census, options = {}) {
       docstring: null,
       deps: [],
       axiomsUsed: axioms,
-      sorry: isSorry(row),
+      sorry: isSorry(row, axioms),
       // The census carries a git BLOB sha1, which is not a sha256 and must not be
       // relabelled as one. This field is the sha256 of the census row's own
       // canonical JSON — a digest of the receipt record, computed here.
@@ -503,7 +573,7 @@ export function buildCertificateGraph(census, options = {}) {
       // returns no consumer.
       // Carried so the identity of the evidence is never lost on the way in.
       certificate: {
-        schema: census.schema ?? CENSUS_SCHEMA,
+        schema: census.schema,
         verdict: row.verdict,
         rc: row.rc,
         blob_sha1: typeof row.blob === "string" ? row.blob : null,
@@ -519,13 +589,15 @@ export function buildCertificateGraph(census, options = {}) {
   // and one shared array made BOTH of them report a dependency only one of them
   // was the source of (and aliased one node's `deps` object into the other's).
   const outgoing = new Map(nodes.map((n) => [n.id, []]));
+  const seenEdgeKeys = new Set();
 
   /** The cite's own file, normalised exactly as every mounted path is normalised.
-   *  A shape `normalizeSourceFile` refuses is not a narrowing leg: it returns null,
-   *  and the reference is then judged on its candidates alone. */
+   *  A shape `normalizeSourceFile` refuses is not a valid project-relative cite
+   *  and returns null so the cite gate refuses it instead of letting a unique FQN
+   *  mount a blank or path-escaping citation. */
   const citedFile = (ref) => {
     try {
-      return normalizeSourceFile(ref.file);
+      return normalizeSourceFile(ref?.file);
     } catch {
       return null;
     }
@@ -549,8 +621,10 @@ export function buildCertificateGraph(census, options = {}) {
   };
 
   for (const ref of ledger) {
-    const fromCandidates = indicesByFqn.get(ref?.from);
-    const toCandidates = indicesByFqn.get(ref?.to);
+    const fromFqn = typeof ref?.from === "string" ? ref.from.trim() : null;
+    const toFqn = typeof ref?.to === "string" ? ref.to.trim() : null;
+    const fromCandidates = fromFqn ? indicesByFqn.get(fromFqn) : undefined;
+    const toCandidates = toFqn ? indicesByFqn.get(toFqn) : undefined;
     if (!fromCandidates || !toCandidates) {
       refuse(
         "target_outside_corpus",
@@ -559,8 +633,9 @@ export function buildCertificateGraph(census, options = {}) {
       );
       continue;
     }
-    if (!(Number.isInteger(ref.line) && ref.line > 0) || typeof ref.file !== "string" || !ref.file) {
-      refuse("reference_needs_a_cite", "a ledger reference without a `file` and a positive `line` is testimony, not evidence", `${ref.from} -> ${ref.to}`);
+    const normCiteFile = citedFile(ref);
+    if (!(Number.isInteger(ref.line) && ref.line > 0) || normCiteFile === null) {
+      refuse("reference_needs_a_cite", "a ledger reference without a project-relative `file` and a positive `line` is testimony, not evidence", `${fromFqn} -> ${toFqn}`);
       continue;
     }
     const kind = normalizeEdgeKind(ref.kind ?? "uses");
@@ -568,13 +643,14 @@ export function buildCertificateGraph(census, options = {}) {
       refuse(
         "edge_kind_not_positionable",
         `the Hub's layout guard (tools/graph-layout/src/index.ts:166) throws on kind ${JSON.stringify(kind)} even though the producer type allows it; refused here rather than mislabelled as "uses"`,
-        `${ref.from} -> ${ref.to}`,
+        `${fromFqn} -> ${toFqn}`,
       );
       continue;
     }
-    // The cite gate above already accepted `ref.file` as present and `ref.line` as
-    // positive; this leg asks the harder question — does that cite name ONE node?
-    const fromIndex = resolveEnd(fromCandidates, citedFile(ref));
+    // The cite gate above already accepted `ref.file` as a valid project-relative
+    // path and `ref.line` as positive; this leg asks the harder question — does
+    // that cite name ONE node?
+    const fromIndex = resolveEnd(fromCandidates, normCiteFile);
     const toIndex = resolveEnd(toCandidates, null);
     if (fromIndex === null || toIndex === null) {
       const end = fromIndex === null ? "from" : "to";
@@ -582,28 +658,47 @@ export function buildCertificateGraph(census, options = {}) {
       refuse(
         "ambiguous_fqn_reference",
         end === "from"
-          ? `the citing FQN ${JSON.stringify(ref.from)} is carried by ${candidates.length} declarations (${candidates.map((index) => normalizedFiles[index]).join(", ")}), and the cite ${ref.file}:${ref.line} selects none of them uniquely, so the mount cannot say which declaration made the reference`
-          : `the target FQN ${JSON.stringify(ref.to)} is carried by ${candidates.length} declarations (${candidates.map((index) => normalizedFiles[index]).join(", ")}); a cite locates the reference, not its target, so no ledger field selects one of them`,
-        `${ref.from} -> ${ref.to}`,
+          ? `the citing FQN ${JSON.stringify(fromFqn)} is carried by ${candidates.length} declarations (${candidates.map((index) => normalizedFiles[index]).join(", ")}), and the cite ${normCiteFile}:${ref.line} selects none of them uniquely, so the mount cannot say which declaration made the reference`
+          : `the target FQN ${JSON.stringify(toFqn)} is carried by ${candidates.length} declarations (${candidates.map((index) => normalizedFiles[index]).join(", ")}); a cite locates the reference, not its target, so no ledger field selects one of them`,
+        `${fromFqn} -> ${toFqn}`,
       );
       continue;
     }
+    if (fromIndex === toIndex) {
+      refuse(
+        "self_reference",
+        "a declaration referencing itself is not a dependency edge between two declarations; PageRank skips self-loops and hierarchical layout shifts them off layer 0",
+        `${fromFqn} -> ${toFqn}`,
+      );
+      continue;
+    }
+    const edgeKey = `${ids[fromIndex]}\0${ids[toIndex]}\0${kind}`;
+    if (seenEdgeKeys.has(edgeKey)) {
+      refuse(
+        "duplicate_ledger_reference",
+        `duplicate ${kind} edge between the same pair of declaration nodes; mounting both would double-weight PageRank and repeat deps`,
+        `${fromFqn} -> ${toFqn}`,
+      );
+      continue;
+    }
+    seenEdgeKeys.add(edgeKey);
     edges.push({
       from: ids[fromIndex],
       to: ids[toIndex],
       kind,
       resolution: "resolved",
-      rawFrom: ref.from,
-      rawTo: ref.to,
+      rawFrom: fromFqn,
+      rawTo: toFqn,
       sourceWaddle: waddle,
       targetWaddle: waddle,
       // `evidence` is deliberately empty: the producer's three words ("corpus",
       // "deps", "import") all mean compiler-reported structure, and a hand-cited
       // source ledger is none of them. The cite rides in resolutionReason.
-      resolutionReason: `certificate ledger cite ${ref.file}:${ref.line}${ref.note ? ` (${ref.note})` : ""}`,
+      resolutionReason: `certificate ledger cite ${normCiteFile}:${ref.line}${ref.note ? ` (${ref.note})` : ""}`,
       evidence: [],
     });
-    outgoing.get(ids[fromIndex]).push(ref.to);
+    const depList = outgoing.get(ids[fromIndex]);
+    if (!depList.includes(toFqn)) depList.push(toFqn);
   }
   for (const node of nodes) node.deps = outgoing.get(node.id) ?? [];
 
@@ -611,7 +706,6 @@ export function buildCertificateGraph(census, options = {}) {
   const ranks = computeFoundationalPageRank(nodes, edges);
   for (const node of nodes) node.importance = ranks.get(node.id) ?? 0;
 
-  const size = options.size ?? 1000;
   const { positions } = layoutHierarchical(nodes, edges, { size });
   const positionRecord = {};
   for (const p of positions) positionRecord[p.id] = { x: p.x, y: p.y };
@@ -625,7 +719,7 @@ export function buildCertificateGraph(census, options = {}) {
     waddles: [waddle],
     generatedAt,
     kernelVerified: false,
-    evidenceClass: "structural-source-only",
+    evidenceClass: EVIDENCE_STATUS,
     totals: {
       decls: nodes.length,
       byWaddle: { [waddle]: { decls: nodes.length } },
@@ -669,7 +763,7 @@ export function buildCertificateGraph(census, options = {}) {
       checks: { resolvedEdgeEndpointsExist: true, totalsMatchNodes: true },
     },
     certification: {
-      schema: census.schema ?? CENSUS_SCHEMA,
+      schema: census.schema,
       sourceArtifactSha256: options.sourceArtifactSha256 ?? null,
       root: census.root ?? null,
       commit: census?.denominators?.commit ?? null,
@@ -681,7 +775,8 @@ export function buildCertificateGraph(census, options = {}) {
         "the Hub re-runs nothing, and no node on this surface is a closure certificate.",
       rowsSeen: rows.length,
       rowsMounted: nodes.length,
-      rowsRefused: refusals.length,
+      rowsRefused,
+      edgesRefused: refusals.length - rowsRefused,
       censusTally: census.census_tally ?? null,
       censusControls: census.controls?.rows?.length ?? null,
       // Named absences, so a reader never mistakes "the bridge did not produce it"
@@ -725,7 +820,7 @@ export function buildCertificateGraph(census, options = {}) {
 }
 
 /**
- * The preconditions `tools/graph-layout/src/index.ts:124-137` enforces before it
+ * The preconditions `tools/graph-layout/src/index.ts:124-191` enforces before it
  * will position a graph, run over an object this bridge just built. It is the
  * mount's own acceptance test in public form: anything that would make the Hub
  * refuse is named here instead of discovered at deploy time.
@@ -741,26 +836,32 @@ export function assertHubMountable(graph, layout) {
     throw new Error("proof graph is missing successful merge-integrity checks");
   }
   if (graph.totals?.decls !== graph.nodes.length) throw new Error("proof graph declaration total does not match node count");
-  const ids = graph.nodes.map((n) => n.id);
+  const ids = graph.nodes.map((node, index) => {
+    if (typeof node?.id !== "string" || node.id.length === 0) {
+      throw new Error(`proof graph node ${index} has no stable ID`);
+    }
+    return node.id;
+  });
   if (new Set(ids).size !== ids.length) throw new Error("proof graph contains duplicate node IDs");
   const known = new Set(ids);
   for (const node of graph.nodes) {
     if (typeof node.waddle !== "string" || !node.waddle) throw new Error(`proof graph node ${node.id} has no waddle`);
   }
-  for (const [index, edge] of graph.edges.entries()) {
-    if (edge.resolution !== "resolved") continue;
+  const resolvedEdges = graph.edges.filter((edge) => edge?.resolution === "resolved");
+  for (const [index, edge] of resolvedEdges.entries()) {
     if (!known.has(edge.from) || !known.has(edge.to)) throw new Error(`resolved edge ${index} references a missing node ID`);
     if (!edge.kind || !LAYOUT_EDGE_KINDS.includes(edge.kind)) {
       throw new Error(`resolved edge ${index} has unsupported kind ${String(edge.kind)}`);
     }
   }
   const sameKeys = (record) => {
+    if (!record || typeof record !== "object") return false;
     const a = Object.keys(record).sort();
     const b = [...ids].sort();
     return a.length === b.length && a.every((k, i) => k === b[i]);
   };
-  if (!sameKeys(layout.positions)) throw new Error("layout position keys do not exactly match graph node IDs");
-  if (!sameKeys(layout.pagerank)) throw new Error("layout PageRank keys do not exactly match graph node IDs");
+  if (!sameKeys(layout?.positions)) throw new Error("layout position keys do not exactly match graph node IDs");
+  if (!sameKeys(layout?.pagerank)) throw new Error("layout PageRank keys do not exactly match graph node IDs");
   return true;
 }
 
@@ -796,7 +897,7 @@ export function buildCompletionReceipt(graph, layout, { graphSha256, layoutSha25
     status: EVIDENCE_STATUS,
     kernelVerified: false,
     generatedAt: graph.generatedAt,
-    repositoryCommit: graph.certification.commit,
+    repositoryCommit: graph.certification?.commit ?? null,
     producer: receiptProducer ?? {
       name: "cfsg-proof-graph-bridge",
       producerFiles: ["patent-portfolio/lib/cfsg-proof-graph-bridge.mjs"],
@@ -807,9 +908,9 @@ export function buildCompletionReceipt(graph, layout, { graphSha256, layoutSha25
     },
     graph: { nodes: graph.nodes.length, edges: graph.edges.length, sha256: graphSha256 },
     layout: {
-      nodes: graph.nodes.length,
-      resolvedEdges: graph.edges.filter((e) => e.resolution === "resolved").length,
-      sourceGraphSha256: graphSha256,
+      nodes: layout.nodeCount,
+      resolvedEdges: layout.resolvedEdgeCount,
+      sourceGraphSha256: layout.sourceGraphSha256,
       sha256: layoutSha256,
     },
   };
@@ -817,7 +918,7 @@ export function buildCompletionReceipt(graph, layout, { graphSha256, layoutSha25
 
 /**
  * The Hub's own consistency gate, ported from
- * `apps/hub/lib/proof-artifacts-cache.ts:184-300` (the 12 `throw` legs of
+ * `apps/hub/lib/proof-artifacts-cache.ts:184-300` (the 15 `throw` sites of
  * `validateArtifacts`). Names are kept faithful to the source so a divergent
  * message here is greppable against the file it came from.
  */
@@ -845,15 +946,17 @@ export function assertHubReceiptConsistent(receipt, graph, layout, { graphSha256
   if (layout.sourceGraphSha256 !== graphSha256 || receipt.layout.sourceGraphSha256 !== graphSha256) {
     throw new Error("proof layout was not derived from the completed graph");
   }
-  const nodeIds = graph.nodes.map((node) => node.id);
+  const graphNodes = Array.isArray(graph.nodes) ? graph.nodes : [];
+  const graphEdges = Array.isArray(graph.edges) ? graph.edges : [];
+  const nodeIds = graphNodes.map((node) => node.id);
   if (
     nodeIds.some((id) => typeof id !== "string" || id.length === 0) ||
     new Set(nodeIds).size !== nodeIds.length
   ) {
     throw new Error("proof graph nodes do not have unique stable IDs");
   }
-  const nodes = graph.nodes.length;
-  const edges = graph.edges.length;
+  const nodes = graphNodes.length;
+  const edges = graphEdges.length;
   if (
     nodes === 0 ||
     receipt.graph.nodes !== nodes ||
@@ -863,7 +966,7 @@ export function assertHubReceiptConsistent(receipt, graph, layout, { graphSha256
   ) {
     throw new Error("proof artifact counts do not match the completion receipt");
   }
-  const resolvedEdges = graph.edges.filter((edge) => edge.resolution === "resolved").length;
+  const resolvedEdges = graphEdges.filter((edge) => edge.resolution === "resolved").length;
   if (receipt.layout.resolvedEdges !== resolvedEdges || layout.resolvedEdgeCount !== resolvedEdges) {
     throw new Error("proof layout resolved-edge count does not match the completed graph");
   }
@@ -893,10 +996,11 @@ export function serializeCertificateGraph(graph, layout, options = {}) {
   const graphSha256 = sha256(graphText);
   const layoutWithDigest = { ...layout, sourceGraphSha256: graphSha256 };
   const layoutText = JSON.stringify(layoutWithDigest);
+  const layoutSha256 = sha256(layoutText);
   const receipt = buildCompletionReceipt(graph, layoutWithDigest, {
     graphSha256,
-    layoutSha256: sha256(layoutText),
+    layoutSha256,
     receiptProducer: options.producer,
   });
-  return { graphText, layoutText, receipt, graphSha256, layoutSha256: sha256(layoutText) };
+  return { graphText, layoutText, receipt, graphSha256, layoutSha256 };
 }
