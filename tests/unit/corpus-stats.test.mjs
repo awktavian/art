@@ -262,3 +262,45 @@ test("a missing or torn state line is reported as unknown, never as drift", () =
   // An invented state cannot smuggle a page name into the sentence either.
   assert.match(gateFailure({ state: "unverified_source" }, 1), /^corpus stats:/);
 });
+
+test("blank strings, arrays, and negative numbers are UNMEASURED, never coerced to 0 sorry", () => {
+  const repo = fixtureRepo(page({ files: 311, lines: "147,310", theorems: "3,768", residual: 42, residualLabel: "open goals" }));
+  const report = writeReport(
+    repo,
+    baseRow({
+      files: "",
+      lines: "   ",
+      theorems: [],
+      sorry_count: "",
+      scientific_open_count: -1,
+    }),
+  );
+  const res = run(repo, report, true);
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /UNMEASURED in wiles\/index\.html: files, lines, theorems, residual/);
+  assert.doesNotMatch(res.stdout + res.stderr, /DRIFT/);
+
+  // Sync must leave all existing tiles untouched rather than writing 0 or -1.
+  assert.equal(run(repo, report, false).status, 0);
+  const html = readFileSync(join(repo, "wiles", "index.html"), "utf8");
+  assert.match(html, /311<\/div><div class="arch-stat-label">files/);
+  assert.match(html, /42<\/div><div class="arch-stat-label">open goals/);
+  assert.doesNotMatch(html, />0<\/div><div class="arch-stat-label">sorry/);
+});
+
+test("invalid PROOF_REPORT_MAX_AGE_HOURS fails loudly as state=error instead of disabling staleness checks", () => {
+  const repo = fixtureRepo(page({ files: 311, lines: "147,310", theorems: "3,768", residual: 42, residualLabel: "open goals" }));
+  const report = writeReport(
+    repo,
+    agedRow({ files: 311, lines: 147310, theorems: 3768, sorry_count: 0, scientific_open_count: 42 }, 400),
+  );
+  for (const bad of ["not-a-number", "", "0", "-5"]) {
+    const res = spawnSync(process.execPath, [join(repo, "scripts", "sync-corpus-stats.mjs"), "--check"], {
+      encoding: "utf8",
+      env: { ...process.env, PROOF_REPORT_PATH: report, PROOF_REPORT_MAX_AGE_HOURS: bad },
+    });
+    assert.equal(res.status, 1, `PROOF_REPORT_MAX_AGE_HOURS=${JSON.stringify(bad)} must fail loudly`);
+    assert.equal(stateOf(res)?.state, STATE.ERROR);
+    assert.match(res.stderr, /PROOF_REPORT_MAX_AGE_HOURS/);
+  }
+});

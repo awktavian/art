@@ -64,7 +64,11 @@ import { STATE, formatStateLine } from "./corpus-stats-state.mjs";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const REPORT = process.env.PROOF_REPORT_PATH ?? "/tmp/proof-report.json";
-const MAX_AGE_HOURS = Number(process.env.PROOF_REPORT_MAX_AGE_HOURS ?? "24");
+const RAW_MAX_AGE_HOURS = process.env.PROOF_REPORT_MAX_AGE_HOURS ?? "24";
+const MAX_AGE_HOURS =
+  typeof RAW_MAX_AGE_HOURS === "string" && RAW_MAX_AGE_HOURS.trim() !== ""
+    ? Number(RAW_MAX_AGE_HOURS)
+    : Number.NaN;
 
 /** page -> the Lean corpus whose statistics it publishes. */
 const PAGES = [{ file: "wiles/index.html", project: "hong" }];
@@ -178,11 +182,18 @@ function emitState(fields) {
 const fmt = (n) => Number(n).toLocaleString("en-US");
 
 /** A measured count, or null when the report carries no number for it.
- *  null is "unmeasured": it renders no verdict and publishes no digit. */
+ *  null is "unmeasured": it renders no verdict and publishes no digit.
+ *  Blank strings, arrays/objects, and negative values are rejected rather than
+ *  coerced to 0 (false closure). */
 function countOrNull(v) {
-  if (typeof v === "boolean" || v === null || v === undefined) return null;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : null;
+  if (typeof v === "number") return Number.isFinite(v) && v >= 0 ? v : null;
+  if (typeof v === "string") {
+    const trimmed = v.trim();
+    if (trimmed === "") return null;
+    const n = Number(trimmed);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+  return null;
 }
 
 /**
@@ -234,6 +245,14 @@ function render(html, row, file) {
 }
 
 function run(check) {
+  if (!Number.isFinite(MAX_AGE_HOURS) || MAX_AGE_HOURS <= 0) {
+    const reason =
+      `invalid PROOF_REPORT_MAX_AGE_HOURS=${JSON.stringify(RAW_MAX_AGE_HOURS)} — ` +
+      `expected a positive finite number`;
+    console.error(`corpus stats: FAIL — ${reason}`);
+    emitState({ state: STATE.ERROR, max_age_h: undefined, reason });
+    return 1;
+  }
   let loaded;
   try {
     loaded = loadRows();

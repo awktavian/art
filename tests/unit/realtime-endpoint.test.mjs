@@ -87,3 +87,34 @@ test("describeRealtimeEndpoint never throws — it returns the reason as text", 
   const text = describeRealtimeEndpoint("director", { hostname: "awktavian.github.io" });
   assert.match(text, /realtime endpoint unavailable/);
 });
+
+test("IPv6 loopback ::1 is bracketed in the resolved ws:// URL", () => {
+  const { resolveRealtimeEndpoint } = fresh();
+  assert.equal(
+    resolveRealtimeEndpoint("voice", { hostname: "::1", params: { project: "clue", colony: "kagami" } }),
+    "ws://[::1]:8766/?project=clue&colony=kagami",
+  );
+  assert.equal(
+    resolveRealtimeEndpoint("director", { hostname: "[::1]" }),
+    "ws://[::1]:8767/",
+  );
+});
+
+test("non-WebSocket override protocols and non-string overrides are rejected", () => {
+  const { resolveRealtimeEndpoint } = fresh();
+  for (const bad of ["https://proxy.example", "http://localhost:8766", "javascript:alert(1)"]) {
+    const err = caught(() => resolveRealtimeEndpoint("voice", { override: bad }));
+    assert.equal(err.name, "TypeError");
+    assert.match(err.message, /must use ws:\/\/ or wss:\/\//);
+  }
+  const typeErr = caught(() => resolveRealtimeEndpoint("voice", { override: 8766 }));
+  assert.equal(typeErr.name, "TypeError");
+  assert.equal(
+    resolveRealtimeEndpoint("voice", { hostname: "localhost", override: "   " }),
+    "ws://localhost:8766/",
+  );
+  assert.equal(
+    resolveRealtimeEndpoint("voice", null),
+    "ws://localhost:8766/",
+  );
+});

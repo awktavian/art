@@ -28,9 +28,45 @@
 // metered cost is 0 because nothing has been billed yet — that is a fact, not
 // a placeholder, and `metered` on each stats row says so explicitly.
 
+const PRICE_KEYS = ['textIn', 'textOut', 'audioIn', 'audioOut'];
+
+function validatePrices(prices) {
+  if (!prices || typeof prices !== 'object' || Array.isArray(prices)) {
+    throw new TypeError('CostMeter: prices must be an object with textIn, textOut, audioIn, audioOut');
+  }
+  const clean = {};
+  for (const key of PRICE_KEYS) {
+    const v = prices[key];
+    if (typeof v !== 'number' || !Number.isFinite(v) || v < 0) {
+      throw new TypeError(`CostMeter: prices.${key} must be a finite non-negative number (got ${String(v)})`);
+    }
+    clean[key] = v;
+  }
+  return Object.freeze(clean);
+}
+
+function splitModalityTokens(details, aggregate) {
+  const detailsObj = details && typeof details === 'object' && !Array.isArray(details) ? details : null;
+  const rawText = detailsObj ? num(detailsObj.text_tokens, null) : null;
+  const rawAudio = detailsObj ? num(detailsObj.audio_tokens, null) : null;
+  const agg = num(aggregate, null);
+  const measured = rawText !== null || rawAudio !== null || agg !== null;
+
+  if (!measured) return { text: 0, audio: 0, measured: false };
+  if (rawText !== null && rawAudio !== null) return { text: rawText, audio: rawAudio, measured: true };
+  if (rawAudio !== null) {
+    // Only audio_tokens was reported in the split: never also bill the full
+    // aggregate as text (which would double-count the audio tokens).
+    return { text: agg !== null ? Math.max(0, agg - rawAudio) : 0, audio: rawAudio, measured: true };
+  }
+  if (rawText !== null) return { text: rawText, audio: 0, measured: true };
+  // Neither split field was reported: fall back to the aggregate, priced as text.
+  return { text: agg, audio: 0, measured: true };
+}
+
 class CostMeter {
   constructor(prices) {
-    this.prices = prices;
+    this.prices = validatePrices(prices);
     this.cents = 0;
     this.responses = 0;
     this.tokens = { textIn: 0, textOut: 0, audioIn: 0, audioOut: 0 };
@@ -46,19 +82,18 @@ class CostMeter {
    * Anything without a usage block contributes nothing — no invented charge.
    */
   record(parsed) {
-    const usage = parsed?.response?.usage ?? parsed?.usage;
-    if (!usage || parsed?.type !== 'response.done') return false;
+    if (!parsed || typeof parsed !== 'object' || parsed.type !== 'response.done') return false;
+    const usage = parsed.response?.usage ?? parsed.usage;
+    if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return false;
 
-    const inDetails = usage.input_token_details || {};
-    const outDetails = usage.output_token_details || {};
+    const input = splitModalityTokens(usage.input_token_details, usage.input_tokens);
+    const output = splitModalityTokens(usage.output_token_details, usage.output_tokens);
+    if (!input.measured && !output.measured) return false;
 
-    // Fall back to the aggregate ONLY for its own field: when the API omits the
-    // per-modality split, all input tokens are priced as text. That is a
-    // documented interpretation of a real number, not a substituted value.
-    const textIn = num(inDetails.text_tokens, num(usage.input_tokens, 0));
-    const audioIn = num(inDetails.audio_tokens, 0);
-    const textOut = num(outDetails.text_tokens, num(usage.output_tokens, 0));
-    const audioOut = num(outDetails.audio_tokens, 0);
+    const textIn = input.text;
+    const audioIn = input.audio;
+    const textOut = output.text;
+    const audioOut = output.audio;
 
     this.tokens.textIn += textIn;
     this.tokens.audioIn += audioIn;
@@ -78,7 +113,7 @@ class CostMeter {
 }
 
 function num(value, fallback) {
-  return Number.isFinite(value) ? value : fallback;
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback;
 }
 
 export { CostMeter, num };
