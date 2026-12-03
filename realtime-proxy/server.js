@@ -31,91 +31,41 @@
 import { createServer } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import { CostMeter } from './cost-meter.js';
+import {
+  TokenBucket,
+  evaluateHttpCors,
+  isWsOriginAllowed,
+  parseProxyConfig,
+  parseRequestUrl,
+} from './proxy-guards.js';
 
 // ═══════════════════════════════════════════════════════════════════════════
 // CONFIG
 // ═══════════════════════════════════════════════════════════════════════════
 
-const PORT = parseInt(process.env.PROXY_PORT || '8766', 10);
-const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
-const MAX_SESSIONS = parseInt(process.env.MAX_SESSIONS || '5', 10);
-const SESSION_COST_CAP = parseInt(process.env.SESSION_COST_CAP || '200', 10); // cents
-const RATE_TOKENS_PER_SEC = parseInt(process.env.RATE_TOKENS_PER_SEC || '10', 10);
-const RATE_BUCKET_MAX = parseInt(process.env.RATE_BUCKET_MAX || '30', 10);
-const ALLOWED_ORIGINS = process.env.ALLOWED_ORIGINS
-  ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim())
-  : null; // null = allow all
-const REALTIME_MODEL = process.env.REALTIME_MODEL;
-const OPENAI_REALTIME_URL = `wss://api.openai.com/v1/realtime?model=${REALTIME_MODEL}`;
-
-// Prices are per 1,000,000 tokens, in USD, for REALTIME_MODEL specifically.
-// They are deliberately NOT defaulted: a stale built-in price table silently
-// mis-meters every session and the cost cap stops meaning what it says. The
-// model id and its prices must travel together (see fly.toml [env]).
-const PRICE_ENV = {
-  textIn: 'REALTIME_PRICE_TEXT_IN_PER_MTOK',
-  textOut: 'REALTIME_PRICE_TEXT_OUT_PER_MTOK',
-  audioIn: 'REALTIME_PRICE_AUDIO_IN_PER_MTOK',
-  audioOut: 'REALTIME_PRICE_AUDIO_OUT_PER_MTOK',
-};
-
 function requireConfig() {
-  const missing = [];
-  if (!OPENAI_API_KEY) missing.push('OPENAI_API_KEY (the upstream credential)');
-  if (!REALTIME_MODEL) {
-    missing.push(
-      'REALTIME_MODEL (the exact OpenAI Realtime model id; no default — a stale ' +
-        'built-in name silently pins every session to a retired model)'
-    );
-  }
-  const prices = {};
-  for (const [key, envName] of Object.entries(PRICE_ENV)) {
-    const raw = process.env[envName];
-    const value = Number(raw);
-    if (raw === undefined || raw === '' || !Number.isFinite(value) || value < 0) {
-      missing.push(`${envName} (USD per 1M tokens for ${REALTIME_MODEL || 'REALTIME_MODEL'})`);
-      continue;
-    }
-    prices[key] = value;
-  }
-  if (missing.length > 0) {
-    console.error('realtime-proxy: refusing to start — missing required configuration:');
-    for (const m of missing) console.error(`  - ${m}`);
+  const parsed = parseProxyConfig(process.env);
+  if (!parsed.ok) {
+    console.error('realtime-proxy: refusing to start — invalid or missing configuration:');
+    for (const m of parsed.missing) console.error(`  - ${m}`);
     process.exit(1);
   }
-  return prices;
+  return parsed.config;
 }
 
-const PRICES = requireConfig();
-
-// ═══════════════════════════════════════════════════════════════════════════
-// TOKEN BUCKET RATE LIMITER
-// ═══════════════════════════════════════════════════════════════════════════
-
-class TokenBucket {
-  constructor(tokensPerSec = RATE_TOKENS_PER_SEC, maxTokens = RATE_BUCKET_MAX) {
-    this.tokensPerSec = tokensPerSec;
-    this.maxTokens = maxTokens;
-    this.tokens = maxTokens;
-    this.lastRefill = Date.now();
-  }
-
-  consume(n = 1) {
-    this._refill();
-    if (this.tokens >= n) {
-      this.tokens -= n;
-      return true;
-    }
-    return false;
-  }
-
-  _refill() {
-    const now = Date.now();
-    const elapsed = (now - this.lastRefill) / 1000;
-    this.tokens = Math.min(this.maxTokens, this.tokens + elapsed * this.tokensPerSec);
-    this.lastRefill = now;
-  }
-}
+const CONFIG = requireConfig();
+const {
+  port: PORT,
+  openAiApiKey: OPENAI_API_KEY,
+  maxSessions: MAX_SESSIONS,
+  sessionCostCap: SESSION_COST_CAP,
+  rateTokensPerSec: RATE_TOKENS_PER_SEC,
+  rateBucketMax: RATE_BUCKET_MAX,
+  allowedOrigins: ALLOWED_ORIGINS,
+  realtimeModel: REALTIME_MODEL,
+  openAiRealtimeUrl: OPENAI_REALTIME_URL,
+  prices: PRICES,
+} = CONFIG;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SESSION TRACKER
@@ -173,14 +123,20 @@ function getSessionStats() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 const httpServer = createServer((req, res) => {
-  // CORS
-  const origin = req.headers.origin || '*';
-  if (ALLOWED_ORIGINS && !ALLOWED_ORIGINS.includes(origin)) {
+  // CORS — allow non-browser health/stats probes without an Origin header while
+  // strictly enforcing ALLOWED_ORIGINS whenever an Origin header is present.
+  const cors = evaluateHttpCors(req.headers.origin, ALLOWED_ORIGINS);
+  if (cors.varyOrigin) {
+    res.setHeader('Vary', 'Origin');
+  }
+  if (!cors.allowed) {
     res.writeHead(403, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Origin not allowed' }));
     return;
   }
-  res.setHeader('Access-Control-Allow-Origin', origin);
+  if (cors.allowOriginHeader) {
+    res.setHeader('Access-Control-Allow-Origin', cors.allowOriginHeader);
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 
@@ -190,7 +146,10 @@ const httpServer = createServer((req, res) => {
     return;
   }
 
-  if (req.url === '/health') {
+  const parsedReqUrl = parseRequestUrl(req.url ?? '/');
+  const pathname = parsedReqUrl ? parsedReqUrl.pathname : null;
+
+  if (pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       status: 'ok',
@@ -201,7 +160,7 @@ const httpServer = createServer((req, res) => {
     return;
   }
 
-  if (req.url === '/stats') {
+  if (pathname === '/stats') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(getSessionStats()));
     return;
@@ -233,7 +192,11 @@ wss.on('connection', (clientWs, req) => {
   // its byColony count with sessions that belong to someone else. The client
   // always has both values (lib/realtime-endpoint.js sets them), so a missing
   // one is a client bug and is reported as such rather than papered over.
-  const url = new URL(req.url, `http://${req.headers.host}`);
+  const url = parseRequestUrl(req.url);
+  if (!url) {
+    clientWs.close(4400, 'Malformed request URL');
+    return;
+  }
   const projectId = url.searchParams.get('project');
   const colonyId = url.searchParams.get('colony');
   if (!projectId || !colonyId) {
@@ -247,7 +210,7 @@ wss.on('connection', (clientWs, req) => {
   }
 
   // Origin check
-  if (ALLOWED_ORIGINS && !ALLOWED_ORIGINS.includes(origin)) {
+  if (!isWsOriginAllowed(origin, ALLOWED_ORIGINS)) {
     clientWs.close(4003, 'Origin not allowed');
     return;
   }
@@ -259,7 +222,7 @@ wss.on('connection', (clientWs, req) => {
   }
 
   const sessionId = `s-${++sessionCounter}`;
-  const bucket = new TokenBucket();
+  const bucket = new TokenBucket(RATE_TOKENS_PER_SEC, RATE_BUCKET_MAX);
   const meter = new CostMeter(PRICES);
 
   console.log(

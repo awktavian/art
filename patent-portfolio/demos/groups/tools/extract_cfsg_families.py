@@ -25,6 +25,7 @@ import json
 import os
 import posixpath
 import re
+import subprocess
 import sys
 
 
@@ -1105,12 +1106,13 @@ def _self_checks(data):
     #    basis must be present
     for t in ["G2", "F4", "D4", "E6", "E7", "E8"]:
         roots = [tuple(r) for r in data["exceptional"][t]["roots"]]
+        rank = int(data["exceptional"][t]["rank"])
         s = set(roots)
         neg_closed = all(tuple(-x for x in r) in s for r in roots)
-        basis_ok = all(all(v == 0 or v == 1 for v in r) for r in roots)
+        basis = [tuple(1 if i == j else 0 for j in range(rank)) for i in range(rank)]
+        basis_ok = rank > 0 and all(b in s for b in basis)
         checks.append({"name": "%s root closure" % t, "count": len(roots),
-                       "pass": neg_closed and len(roots) % 2 == 0})
-        del basis_ok
+                       "pass": neg_closed and basis_ok and len(roots) % 2 == 0})
     # 4. the Y443 graph must be a simple undirected graph on 12 nodes
     edges = data["monsterY443"]["adjacency"]
     ok = all(len(e) == 2 and e[0] < e[1] and e[1] < 12 for e in edges)
@@ -1130,6 +1132,23 @@ def _self_checks(data):
     return checks
 
 
+def resolve_source_commit(root: str) -> str | None:
+    """Read HEAD commit SHA safely via argv without invoking a shell."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", root, "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if proc.returncode != 0:
+            return None
+        return proc.stdout.strip() or None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("cfsg_root")
@@ -1141,10 +1160,7 @@ def main():
     # the brake in the lane contract forbids any build; we only read tracked text
     commit = args.commit
     if commit is None:
-        try:
-            commit = os.popen("git -C %s rev-parse HEAD" % root).read().strip() or None
-        except Exception:  # noqa: BLE001
-            commit = None
+        commit = resolve_source_commit(root)
 
     led = Ledger(root)
     data = {}

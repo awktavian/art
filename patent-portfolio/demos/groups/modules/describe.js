@@ -49,11 +49,13 @@ export function makeProvenanceReader(provenance) {
     }
     return out.sort((a, b) => (a.pointer < b.pointer ? -1 : 1));
   };
+  const hasOwn = (pointer) =>
+    typeof pointer === "string" && Object.prototype.hasOwnProperty.call(pointers, pointer);
   return {
     loaded: !!provenance,
-    has: (pointer) => Object.prototype.hasOwnProperty.call(pointers, pointer),
-    at: (pointer) => pointers[pointer] || null,
-    cite: (pointer) => citeOf(pointers[pointer]),
+    has: hasOwn,
+    at: (pointer) => (hasOwn(pointer) ? pointers[pointer] || null : null),
+    cite: (pointer) => (hasOwn(pointer) ? citeOf(pointers[pointer]) : null),
     children,
     count: Object.keys(pointers).length,
     source: provenance ? provenance.source : null,

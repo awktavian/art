@@ -152,12 +152,17 @@ export function urlForPath(file) {
 
 /** Repository-relative page path a `<origin>/art/...` URL maps back to, or null. */
 export function pathForUrl(url) {
+  if (typeof url !== "string") return null;
   const prefix = `${SITE_ORIGIN}${SITE_BASE}/`;
-  if (!url.startsWith(prefix)) return null;
-  const rest = decodeURIComponent(url.slice(prefix.length));
+  const cleanUrl = url.trim().split(/[?#]/, 1)[0];
+  if (!cleanUrl.startsWith(prefix)) return null;
+  const rest = safeDecodeURIComponent(cleanUrl.slice(prefix.length));
+  if (rest === null || rest.includes("\0")) return null;
   if (rest === "") return "index.html";
-  if (url.endsWith("/")) return `${rest}index.html`;
-  return rest;
+  const candidate = cleanUrl.endsWith("/") ? `${rest}index.html` : rest;
+  const resolved = resolve(root, candidate);
+  if (!resolved.startsWith(`${root}${sep}`)) return null;
+  return resolved.slice(root.length + 1).split(sep).join("/");
 }
 
 function encodePath(path) {
@@ -168,8 +173,12 @@ function encodePath(path) {
 }
 
 export function isNoIndex(source) {
-  return /<meta\b[^>]*name=["']robots["'][^>]*content=["'][^"']*\bnoindex\b[^"']*["']/i.test(
-    source,
+  const published = String(source).replace(/<!--[\s\S]*?-->/g, "");
+  return (
+    findMeta(
+      published,
+      (name, content) => name.toLowerCase() === "robots" && /\bnoindex\b/i.test(content),
+    ) !== null
   );
 }
 
@@ -316,18 +325,23 @@ export function resolveRelative(value, file, fileSet) {
   const prefix = `${SITE_ORIGIN}${SITE_BASE}/`;
   let path;
   if (/^https?:/i.test(trimmed)) {
-    if (!trimmed.startsWith(prefix)) return null;
-    path = decodeURIComponent(trimmed.slice(prefix.length)).replace(/^\/+/, "");
-    if (path === "") return null;
+    const withoutQueryHash = trimmed.split(/[?#]/, 1)[0];
+    if (!withoutQueryHash.startsWith(prefix)) return null;
+    const decoded = safeDecodeURIComponent(withoutQueryHash.slice(prefix.length));
+    if (decoded === null || decoded.includes("\0")) return null;
+    const stripped = decoded.replace(/^\/+/, "");
+    if (stripped === "") return null;
+    const resolved = resolve(root, stripped);
+    if (!resolved.startsWith(`${root}${sep}`)) return null;
+    path = resolved.slice(root.length + 1).split(sep).join("/");
   } else if (trimmed.startsWith("/")) {
     return null;
   } else {
     const decoded = safeDecodeURIComponent(trimmed.split(/[?#]/, 1)[0]);
-    if (decoded === null) return null;
-    path = resolve(dirname(resolve(root, file)), decoded)
-      .slice(root.length + 1)
-      .split(sep)
-      .join("/");
+    if (decoded === null || decoded.includes("\0")) return null;
+    const resolved = resolve(dirname(resolve(root, file)), decoded);
+    if (!resolved.startsWith(`${root}${sep}`)) return null;
+    path = resolved.slice(root.length + 1).split(sep).join("/");
   }
   return fileSet.has(path) ? path : null;
 }

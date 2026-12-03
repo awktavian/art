@@ -111,3 +111,57 @@ def test_shipped_carriers_stay_bound_to_one_cfsg_commit():
     assert len(checks) >= 15, "internal consistency checks were dropped"
     failing = [c["name"] for c in checks if not c.get("pass")]
     assert failing == [], f"generator self-checks failed: {failing}"
+
+
+def test_extractor_resolves_commit_without_shell_and_checks_simple_basis(tmp_path: Path):
+    import copy
+    import importlib.util
+    import subprocess
+
+    spec = importlib.util.spec_from_file_location(
+        "extract_cfsg_families",
+        GROUPS_DIR / "tools" / "extract_cfsg_families.py",
+    )
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    tricky = tmp_path / "repo with spaces; $(exit 99)"
+    tricky.mkdir()
+    assert mod.resolve_source_commit(str(tricky)) is None
+
+    subprocess.run(["git", "-C", str(tricky), "init", "-q"], check=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(tricky),
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "--allow-empty",
+            "-q",
+            "-m",
+            "init",
+        ],
+        check=True,
+    )
+    sha = mod.resolve_source_commit(str(tricky))
+    assert sha is not None and len(sha) == 40
+
+    families = _load_json(FAMILIES_PATH)
+    assert all(c["pass"] for c in mod._self_checks(families))
+
+    broken = copy.deepcopy(families)
+    broken["exceptional"]["G2"]["roots"] = [
+        r for r in broken["exceptional"]["G2"]["roots"] if r not in ([1, 0], [-1, 0])
+    ]
+    try:
+        mod._self_checks(broken)
+    except ValueError as exc:
+        assert "G2 root closure" in str(exc)
+    else:
+        raise AssertionError("expected ValueError when G2 simple basis root is missing")
+

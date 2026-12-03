@@ -19,27 +19,28 @@
 import { createServer } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import Anthropic from '@anthropic-ai/sdk';
+import {
+  createDirectorSession,
+  parseClaudeProxyConfig,
+  parseRequestUrl,
+} from './proxy-guards.js';
 
 // ═══════════════════════════════════════════════════════════════════════════
 // CONFIG
 // ═══════════════════════════════════════════════════════════════════════════
 
-const PORT = parseInt(process.env.CLAUDE_PROXY_PORT || '8767', 10);
-const API_KEY = process.env.ANTHROPIC_API_KEY;
 // No default model id. The literal 'claude-sonnet-4-20250514' was pinned in the
 // API call below; model ids retire, and a hardcoded one silently keeps a
 // deployed director on a snapshot nobody chose. It comes from the environment
 // alongside the credential it is used with.
-const MODEL = process.env.CLAUDE_DIRECTOR_MODEL;
-
-const missing = [];
-if (!API_KEY) missing.push('ANTHROPIC_API_KEY');
-if (!MODEL) missing.push('CLAUDE_DIRECTOR_MODEL (exact Anthropic model id, e.g. from the Anthropic models API)');
-if (missing.length > 0) {
-  console.error('claude-proxy: refusing to start — missing required configuration:');
-  for (const m of missing) console.error(`  - ${m}`);
+const parsedConfig = parseClaudeProxyConfig(process.env);
+if (!parsedConfig.ok) {
+  console.error('claude-proxy: refusing to start — invalid or missing configuration:');
+  for (const m of parsedConfig.missing) console.error(`  - ${m}`);
   process.exit(1);
 }
+
+const { port: PORT, apiKey: API_KEY, model: MODEL } = parsedConfig.config;
 
 const anthropic = new Anthropic({ apiKey: API_KEY });
 
@@ -115,8 +116,16 @@ JSON Schema:
 const httpServer = createServer((req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 
-  if (req.url === '/health') {
+  if (req.method === 'OPTIONS') {
+    res.writeHead(204);
+    res.end();
+    return;
+  }
+
+  const parsedUrl = parseRequestUrl(req.url ?? '/');
+  if (parsedUrl?.pathname === '/health') {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ status: 'ok', service: 'claude-proxy' }));
     return;
@@ -132,115 +141,65 @@ const httpServer = createServer((req, res) => {
 
 const wss = new WebSocketServer({ server: httpServer });
 
+function safeWsSend(ws, payload) {
+  if (ws.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify(payload));
+  }
+}
+
 wss.on('connection', (ws) => {
   console.log('[claude-proxy] Client connected');
 
-  // Conversation history for this session
-  const history = [];
+  const session = createDirectorSession({
+    send: (payload) => safeWsSend(ws, payload),
+    onLogError: (kind, detail) => {
+      if (kind === 'parse') {
+        console.error('[claude-proxy] Failed to parse response:', detail);
+      } else {
+        console.error('[claude-proxy] API error:', detail);
+      }
+    },
+    streamTurn: async ({ messages, registerStream }) => {
+      const stream = anthropic.messages.stream({
+        model: MODEL,
+        max_tokens: 500,
+        system: DIRECTOR_SYSTEM,
+        messages,
+      });
+      registerStream(stream);
+
+      let fullResponse = '';
+      stream.on('text', (text) => {
+        fullResponse += text;
+      });
+      await stream.finalMessage();
+      return fullResponse;
+    },
+  });
 
   ws.on('message', async (data) => {
     try {
       const msg = JSON.parse(data.toString());
 
-      if (msg.type === 'scene_tick') {
-        await handleSceneTick(ws, msg, history);
+      if (msg && msg.type === 'scene_tick') {
+        await session.enqueueTick(msg);
       }
     } catch (err) {
       console.error('[claude-proxy] Error:', err.message);
-      ws.send(JSON.stringify({ type: 'error', message: err.message }));
+      safeWsSend(ws, { type: 'error', message: err.message });
     }
   });
 
   ws.on('close', () => {
+    session.close();
     console.log('[claude-proxy] Client disconnected');
   });
-});
 
-// ═══════════════════════════════════════════════════════════════════════════
-// SCENE TICK HANDLER
-// ═══════════════════════════════════════════════════════════════════════════
-
-async function handleSceneTick(ws, msg, history) {
-  const { scene_state, events, elapsed_ms, tick_number } = msg;
-
-  // Build user message
-  const userContent = JSON.stringify({
-    tick: tick_number,
-    elapsed_seconds: Math.round(elapsed_ms / 1000),
-    characters: scene_state.characters,
-    recent_events: events,
-    world: scene_state.world
+  ws.on('error', (err) => {
+    session.close();
+    console.error('[claude-proxy] Socket error:', err.message);
   });
-
-  // Add to history (keep last 10 exchanges for context)
-  history.push({ role: 'user', content: userContent });
-  if (history.length > 20) history.splice(0, 2);
-
-  try {
-    // Stream response from Claude
-    const stream = anthropic.messages.stream({
-      model: MODEL,
-      max_tokens: 500,
-      system: DIRECTOR_SYSTEM,
-      messages: history
-    });
-
-    let fullResponse = '';
-
-    stream.on('text', (text) => {
-      fullResponse += text;
-      // Try to parse partial JSON and send incremental updates
-      // For simplicity, we'll just accumulate and send at end
-    });
-
-    const finalMessage = await stream.finalMessage();
-
-    // Add assistant response to history
-    history.push({ role: 'assistant', content: fullResponse });
-
-    // Parse and send the response
-    try {
-      const parsed = JSON.parse(fullResponse);
-
-      // Send each action individually for animation timing
-      if (parsed.actions) {
-        for (const action of parsed.actions) {
-          ws.send(JSON.stringify({ type: 'action', ...action }));
-        }
-      }
-
-      // Send audio cues
-      if (parsed.audio_cues) {
-        ws.send(JSON.stringify({ type: 'audio_cues', cues: parsed.audio_cues }));
-      }
-
-      // Send title card if present
-      if (parsed.title_card) {
-        ws.send(JSON.stringify({ type: 'title_card', ...parsed.title_card }));
-      }
-
-      // Send camera direction
-      if (parsed.camera) {
-        ws.send(JSON.stringify({ type: 'camera', ...parsed.camera }));
-      }
-
-      // Signal beat complete
-      ws.send(JSON.stringify({
-        type: 'beat_complete',
-        scene_beat: parsed.scene_beat,
-        tick: tick_number
-      }));
-
-    } catch (parseErr) {
-      console.error('[claude-proxy] Failed to parse response:', fullResponse.slice(0, 200));
-      ws.send(JSON.stringify({ type: 'error', message: 'Invalid JSON from AI' }));
-    }
-
-  } catch (apiErr) {
-    console.error('[claude-proxy] API error:', apiErr.message);
-    ws.send(JSON.stringify({ type: 'error', message: apiErr.message }));
-  }
-}
+});
 
 // ═══════════════════════════════════════════════════════════════════════════
 // GRACEFUL SHUTDOWN
