@@ -90,7 +90,7 @@ const size = dump.size;
 const state = { levels: 4, threshold: 1e-3, epsDraw: 0.02, ...dump.state };
 const only = new Set(rows.map((r) => r.idx));
 
-const scene = makeScene(which, dump.seed ?? 'e8-omnibus-1102', { field: { amplitude: state.amplitude ?? 1.5 } });
+const scene = makeScene(which, dump.seed ?? 'e8-omnibus-1102', { field: { amplitude: state.amplitude ?? 1.5, law } });
 const render = (over) => {
   const buf = scene.alloc(size, size);
   scene.render(size, size, dump.frame ?? 0, { ...state, only, ...over }, buf);

@@ -16,6 +16,38 @@
     // Boot marker (debug + sanity check)
     window.__evening_edit_boot = Date.now();
 
+    function escapeHtml(value) {
+        return String(value ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function safeProductUrl(raw) {
+        if (typeof raw !== 'string' || !raw.trim()) return null;
+        try {
+            const base = typeof window !== 'undefined' && window.location?.origin
+                ? window.location.origin
+                : 'https://awktavian.github.io';
+            const parsed = new URL(raw, base);
+            if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+                return parsed.href;
+            }
+        } catch {
+            return null;
+        }
+        return null;
+    }
+
+    function findCardByProductId(productId) {
+        for (const el of document.querySelectorAll('.product-card')) {
+            if (el.dataset?.productId === String(productId)) return el;
+        }
+        return null;
+    }
+
     // ═══════════════════════════════════════════════════════════════════════
     // HEARTS PERSISTENCE — Synced across galleries
     // ═══════════════════════════════════════════════════════════════════════
@@ -473,23 +505,23 @@
             
             if (!wasHearted) {
                 bumpBadge('favorites', 1);
-                createHeartParticles(document.querySelector(`[data-product-id="${productId}"]`));
+                createHeartParticles(findCardByProductId(productId));
             }
-            
+
             updateHeartButtons();
             updateStats();
             return !wasHearted;
         }
-        
+
         // Fallback to localStorage
         const hearts = getHeartedItems();
-        
+
         if (hearts.has(productId)) {
             hearts.delete(productId);
                 } else {
             hearts.add(productId);
             bumpBadge('favorites', 1);
-            createHeartParticles(document.querySelector(`[data-product-id="${productId}"]`));
+            createHeartParticles(findCardByProductId(productId));
         }
         
         saveHeartedItems(hearts);
@@ -557,6 +589,7 @@
     async function loadGallery() {
         try {
             const response = await fetch('./data/gallery.json');
+            if (!response.ok) throw new Error(`HTTP ${response.status}`);
             gallery = await response.json();
             return gallery;
         } catch (error) {
@@ -569,57 +602,72 @@
         const hearts = getHeartedItems();
         const isHearted = hearts.has(product.id);
         const delay = index * 0.1;
-        
-        return `
-            <article class="product-card" data-product-id="${product.id}" style="--delay: ${delay}s">
-                <button 
-                    class="heart-button ${isHearted ? 'hearted' : ''}" 
-                    data-product-id="${product.id}" 
-                    aria-label="Add ${product.name} to favorites"
-                    aria-pressed="${isHearted}"
-                >
-                    ${isHearted ? '❤️' : '🤍'}
-                </button>
-                <a href="${product.product_url}" target="_blank" rel="noopener" class="product-card__link" aria-label="View ${product.name} on ${product.brand}">
+        const idAttr = escapeHtml(product.id);
+        const nameHtml = escapeHtml(product.name);
+        const brandHtml = escapeHtml(product.brand);
+        const makerHtml = escapeHtml(product.maker || '');
+        const descHtml = escapeHtml(product.description || '');
+        const priceHtml = escapeHtml(product.price_display || '');
+        const materialHtml = product.material ? escapeHtml(product.material) : '';
+        const badgeHtml = product.badge ? escapeHtml(product.badge) : '';
+        const imgAttr = escapeHtml(product.local_image || '');
+        const safeUrl = safeProductUrl(product.product_url);
+        const currentStatus = escapeHtml(getItemStatus(product.id) || '');
+        const statusLabel = escapeHtml(getItemStatus(product.id) || 'Just looking');
+        const imageInner = `
                     <div class="product-card__image-container">
-                        <img 
-                            src="./images/${product.local_image}" 
-                            alt="${product.name} by ${product.brand}"
+                        <img
+                            src="./images/${imgAttr}"
+                            alt="${nameHtml} by ${brandHtml}"
                             class="product-card__image"
                             loading="lazy"
                         >
                         <div class="product-card__shimmer"></div>
-                        ${product.badge ? `<span class="product-card__badge">${product.badge}</span>` : ''}
-                    </div>
-                </a>
+                        ${badgeHtml ? `<span class="product-card__badge">${badgeHtml}</span>` : ''}
+                    </div>`;
+
+        return `
+            <article class="product-card" data-product-id="${idAttr}" style="--delay: ${delay}s">
+                <button
+                    class="heart-button ${isHearted ? 'hearted' : ''}"
+                    type="button"
+                    data-product-id="${idAttr}"
+                    aria-label="Add ${nameHtml} to favorites"
+                    aria-pressed="${isHearted}"
+                >
+                    ${isHearted ? '❤️' : '🤍'}
+                </button>
+                ${safeUrl
+                    ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" class="product-card__link" aria-label="View ${nameHtml} on ${brandHtml}">${imageInner}</a>`
+                    : `<div class="product-card__link">${imageInner}</div>`}
                 <div class="product-card__content">
                     <div class="product-card__header">
-                        <span class="product-card__brand">${product.brand}</span>
-                        <span class="product-card__origin">${product.maker || ''}</span>
+                        <span class="product-card__brand">${brandHtml}</span>
+                        <span class="product-card__origin">${makerHtml}</span>
                     </div>
-                    <h3 class="product-card__name">${product.name}</h3>
-                    <p class="product-card__description">${product.description}</p>
+                    <h3 class="product-card__name">${nameHtml}</h3>
+                    <p class="product-card__description">${descHtml}</p>
                     <footer class="product-card__footer">
-                        <div class="product-card__status" data-status="${getItemStatus(product.id) || ''}">
-                          <button class="status-button" type="button" data-product-id="${product.id}" aria-label="Set status for ${product.name}">
+                        <div class="product-card__status" data-status="${currentStatus}">
+                          <button class="status-button" type="button" data-product-id="${idAttr}" aria-label="Set status for ${nameHtml}">
                             <span class="status-dot"></span>
-                            <span class="status-label">${getItemStatus(product.id) || 'Just looking'}</span>
+                            <span class="status-label">${statusLabel}</span>
                           </button>
                           <div class="status-menu" role="menu" aria-hidden="true">
                             ${['wishlisted','considering','ordered','purchased','owned','returned','cancelled'].map(st => `
-                              <button class="status-option" type="button" role="menuitem" data-status="${st}" data-product-id="${product.id}">${st}</button>`).join('')}
+                              <button class="status-option" type="button" role="menuitem" data-status="${st}" data-product-id="${idAttr}">${st}</button>`).join('')}
                           </div>
                         </div>
                         <div class="product-card__price-container">
-                            <span class="product-card__price">${product.price_display}</span>
-                            ${product.material ? `<span class="product-card__material">${product.material}</span>` : ''}
+                            <span class="product-card__price">${priceHtml}</span>
+                            ${materialHtml ? `<span class="product-card__material">${materialHtml}</span>` : ''}
                         </div>
-                        <a href="${product.product_url}" target="_blank" rel="noopener" class="product-card__cta">
+                        ${safeUrl ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" class="product-card__cta">
                             <span>View</span>
                             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                                 <path d="M7 17L17 7M17 7H7M17 7V17"/>
                             </svg>
-                        </a>
+                        </a>` : ''}
                     </footer>
                 </div>
             </article>
@@ -773,13 +821,14 @@
         document.querySelectorAll('a[href^="#"]').forEach(link => {
             link.addEventListener('click', (e) => {
                 const targetId = link.getAttribute('href');
+                if (!targetId || targetId === '#' || !targetId.startsWith('#')) return;
                 const target = document.querySelector(targetId);
-                
+
                 if (target) {
                     e.preventDefault();
                     const navHeight = 80;
                     const targetPosition = target.getBoundingClientRect().top + window.scrollY - navHeight;
-                    
+
                     window.scrollTo({
                         top: targetPosition,
                         behavior: 'smooth'
@@ -842,7 +891,7 @@
                 if (['ordered','purchased','owned','returned'].includes(status)) bumpBadge('orders', 1);
 
                 // Update UI in-place
-                const card = document.querySelector(`.product-card[data-product-id="${productId}"]`);
+                const card = findCardByProductId(productId);
                 const wrapper = card?.querySelector('.product-card__status');
                 if (wrapper) {
                     wrapper.dataset.status = status;
@@ -914,16 +963,17 @@
                 <div class="drawer__section-title">${label}</div>
                 ${items.map(p => {
                     const st = getItemStatus(p.id) || '';
+                    const safeUrl = safeProductUrl(p.product_url);
                     return `
-                      <div class="drawer-item" data-product-id="${p.id}">
-                        <img class="drawer-item__img" src="./images/${p.local_image}" alt="${p.name}">
+                      <div class="drawer-item" data-product-id="${escapeHtml(p.id)}">
+                        <img class="drawer-item__img" src="./images/${escapeHtml(p.local_image || '')}" alt="${escapeHtml(p.name)}">
                         <div>
-                          <div class="drawer-item__name">${p.name}</div>
-                          <div class="drawer-item__meta">${p.brand} · ${p.price_display || ''}</div>
+                          <div class="drawer-item__name">${escapeHtml(p.name)}</div>
+                          <div class="drawer-item__meta">${escapeHtml(p.brand)} · ${escapeHtml(p.price_display || '')}</div>
                         </div>
                         <div class="drawer-item__right">
-                          <div class="drawer-pill"><span class="drawer-pill__dot" style="background:${statusDot(st)}"></span>${st || 'Just looking'}</div>
-                          <a class="product-card__cta" href="${p.product_url}" target="_blank" rel="noopener"><span>View</span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 17L17 7M17 7H7M17 7V17"/></svg></a>
+                          <div class="drawer-pill"><span class="drawer-pill__dot" style="background:${statusDot(st)}"></span>${escapeHtml(st || 'Just looking')}</div>
+                          ${safeUrl ? `<a class="product-card__cta" href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener"><span>View</span><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M7 17L17 7M17 7H7M17 7V17"/></svg></a>` : ''}
                         </div>
                       </div>
                     `;

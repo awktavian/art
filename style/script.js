@@ -45,12 +45,14 @@ const outfitPresets = document.querySelectorAll('.outfit-preset');
 // Render outfit items
 function renderOutfit(outfitName) {
     const items = outfits[outfitName];
+    if (!items || !outfitItemsContainer) return;
     let total = 0;
-    
+
     outfitItemsContainer.innerHTML = '';
-    
+
     items.forEach((productKey, index) => {
         const product = products[productKey];
+        if (!product) return;
         total += product.price;
         
         const itemEl = document.createElement('div');
@@ -85,6 +87,7 @@ function renderOutfit(outfitName) {
 
 // Animate price counter
 function animateTotal(target) {
+    if (!outfitTotalPrice) return;
     const duration = 600;
     const start = parseInt(outfitTotalPrice.textContent.replace(/[$,]/g, '')) || 0;
     const startTime = performance.now();
@@ -170,11 +173,12 @@ function initParallax() {
 // Smooth scroll for nav links
 document.querySelectorAll('.nav-links a').forEach(link => {
     link.addEventListener('click', (e) => {
-        e.preventDefault();
         const targetId = link.getAttribute('href');
+        if (!targetId || targetId === '#' || !targetId.startsWith('#')) return;
         const targetEl = document.querySelector(targetId);
-        
+
         if (targetEl) {
+            e.preventDefault();
             targetEl.scrollIntoView({
                 behavior: 'smooth',
                 block: 'start'

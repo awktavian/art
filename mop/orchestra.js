@@ -46,9 +46,9 @@
                 noteIndices[id] = 0;
                 return;
             }
-            
-            // Binary search for efficiency
-            let lo = 0, hi = notes.length - 1;
+
+            // Binary search for first note starting at or after timeMs
+            let lo = 0, hi = notes.length;
             while (lo < hi) {
                 const mid = Math.floor((lo + hi) / 2);
                 if (notes[mid][0] < timeMs) {
@@ -57,8 +57,19 @@
                     hi = mid;
                 }
             }
-            // Back up a bit to catch notes that started before but are still playing
-            noteIndices[id] = Math.max(0, lo - 10);
+
+            // Maintain the same invariant as updateVisualization(): point at the
+            // earliest note whose release tail (start + dur + 200ms) has not yet
+            // elapsed, so long sustained notes started >10 notes earlier stay active.
+            let earliestActive = Math.min(lo, notes.length - 1);
+            for (let i = 0; i < lo; i++) {
+                const [start, dur] = notes[i];
+                if (start + dur >= timeMs - 200) {
+                    earliestActive = i;
+                    break;
+                }
+            }
+            noteIndices[id] = Math.max(0, earliestActive);
         });
         console.log('🎻 Seeked to', Math.floor(timeMs), 'ms');
     }
@@ -87,27 +98,30 @@
             let maxVel = 0;
             const idx = noteIndices[instId];
             
-            // Search forward from current index
-            for (let i = Math.max(0, idx - 5); i < notes.length && i < idx + 50; i++) {
+            // Search forward from current index until notes start well past currentTimeMs.
+            // Do not cap at idx + 50: a long sustained pedal note keeps idx anchored while
+            // >50 shorter notes play above it.
+            for (let i = Math.max(0, idx - 5); i < notes.length; i++) {
                 const [start, dur, vel] = notes[i];
                 const end = start + dur;
-                
+
+                // Stop searching once note start times are past current time window
+                if (start > currentTimeMs + 500) break;
+
                 // Note is playing if current time is within its duration
                 // Add tolerance for attack/release
                 if (currentTimeMs >= start - 20 && currentTimeMs <= end + 100) {
                     maxVel = Math.max(maxVel, vel);
                 }
-                
-                // Stop searching if we're past current time
-                if (start > currentTimeMs + 500) break;
             }
 
-            instrumentActivity[instId] = maxVel / 127;
+            const normalizedActivity = Math.min(1, Math.max(0, maxVel / 127));
+            instrumentActivity[instId] = normalizedActivity;
 
             // Update section activity
             const section = SECTIONS[instId];
-            if (section && maxVel > 0) {
-                sectionActivity[section] = Math.max(sectionActivity[section], maxVel / 127);
+            if (section && normalizedActivity > 0) {
+                sectionActivity[section] = Math.max(sectionActivity[section] || 0, normalizedActivity);
             }
         });
 
@@ -178,18 +192,29 @@
     
     audio.addEventListener('play', () => {
         console.log('🎻 Orchestra: playing');
+        if (animationId !== null) {
+            cancelAnimationFrame(animationId);
+            animationId = null;
+        }
         lastTime = audio.currentTime * 1000;
         seekTo(lastTime);
-        updateVisualization();
+        updateVisualizationFrame();
+        animationId = requestAnimationFrame(updateVisualization);
     });
 
     audio.addEventListener('pause', () => {
         console.log('🎻 Orchestra: paused');
-        cancelAnimationFrame(animationId);
+        if (animationId !== null) {
+            cancelAnimationFrame(animationId);
+            animationId = null;
+        }
     });
 
     audio.addEventListener('ended', () => {
-        cancelAnimationFrame(animationId);
+        if (animationId !== null) {
+            cancelAnimationFrame(animationId);
+            animationId = null;
+        }
         // Reset everything
         Object.keys(noteIndices).forEach(id => noteIndices[id] = 0);
         instruments.forEach(inst => {
@@ -235,6 +260,14 @@
     // INIT
     // =========================================================================
     
+    window.__orchestra = {
+        seekTo,
+        updateVisualizationFrame,
+        noteIndices,
+        instrumentActivity,
+        sectionActivity
+    };
+
     const totalNotes = Object.values(NOTES).reduce((a, b) => a + b.length, 0);
     console.log('🎻 Orchestra Visualization');
     console.log('   Instruments:', Object.keys(NOTES).length);

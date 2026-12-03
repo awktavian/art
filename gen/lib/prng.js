@@ -71,7 +71,7 @@ export class PRNG {
      * Integer in [min, max] (inclusive)
      */
     int(min, max) {
-        return Math.floor(this.range(min, max + 1));
+        return Math.min(max, Math.floor(this.range(min, max + 1)));
     }
 
     /**
@@ -116,6 +116,7 @@ export class PRNG {
      */
     uniqueInts(n, min, max) {
         const range = max - min + 1;
+        if (n <= 0 || range <= 0) return [];
         if (n > range) n = range;
 
         const set = new Set();
@@ -130,14 +131,26 @@ export class PRNG {
      * weights array should sum to 1 (or will be normalized)
      */
     weighted(items, weights) {
-        const total = weights.reduce((a, b) => a + b, 0);
-        let r = this.next() * total;
-
+        if (!items || items.length === 0) return undefined;
+        let total = 0;
+        let lastPositive = -1;
         for (let i = 0; i < items.length; i++) {
-            r -= weights[i];
-            if (r <= 0) return items[i];
+            const w = weights[i];
+            if (w > 0) {
+                total += w;
+                lastPositive = i;
+            }
         }
-        return items[items.length - 1];
+        if (!(total > 0) || lastPositive < 0) return items[items.length - 1];
+
+        let r = this.next() * total;
+        for (let i = 0; i < items.length; i++) {
+            const w = weights[i];
+            if (!(w > 0)) continue;
+            r -= w;
+            if (r < 0) return items[i];
+        }
+        return items[lastPositive];
     }
 
     /**

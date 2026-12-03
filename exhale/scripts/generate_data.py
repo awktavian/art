@@ -88,14 +88,18 @@ ARC_META = {
 }
 
 
-def run_git_command(cmd: list[str]) -> str:
+def run_git_command(cmd: list[str], repo_path: Path = REPO_PATH) -> str:
     """Run a git command in the repo directory."""
     result = subprocess.run(
         ["git"] + cmd,
-        cwd=REPO_PATH,
+        cwd=repo_path,
         capture_output=True,
         text=True
     )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"git {' '.join(cmd)} failed in {repo_path} (rc={result.returncode}): {result.stderr.strip()}"
+        )
     return result.stdout
 
 
@@ -133,34 +137,27 @@ def get_commit_type(subject: str) -> str:
     return "other"
 
 
-def parse_commits():
-    """Parse all commits since the cutoff date."""
-    # Get commit list with stats
-    log_format = "%H|%h|%s|%ai|%an"
-    log_output = run_git_command([
-        "log",
-        f"--since={CUTOFF_DATE}",
-        f"--pretty=format:{log_format}",
-        "--numstat"
-    ])
-    
+FIELD_SEP = "\x1f"
+
+
+def parse_commits_from_log(log_output: str) -> list[dict]:
+    """Parse git log --numstat output formatted with FIELD_SEP-delimited headers."""
     commits = []
     current_commit = None
     file_changes = []
-    
+
     for line in log_output.split("\n"):
-        if "|" in line and line.count("|") >= 4:
-            # This is a commit line
+        if FIELD_SEP in line and line.count(FIELD_SEP) >= 4:
             if current_commit:
                 current_commit["files"] = file_changes
                 commits.append(current_commit)
-            
-            parts = line.split("|")
-            hash_full, hash_short, subject, date_str, author = parts[:5]
-            
-            # Parse date - git format: "2026-01-25 23:30:33 -0800"
-            dt = datetime.strptime(date_str.split(" -")[0].split(" +")[0], "%Y-%m-%d %H:%M:%S")
-            
+
+            hash_full, hash_short, subject, date_str, author = line.split(FIELD_SEP, 4)
+
+            # Parse date - git %ai format: "2026-01-25 23:30:33 -0800"
+            date_tokens = date_str.strip().split()
+            dt = datetime.strptime(" ".join(date_tokens[:2]), "%Y-%m-%d %H:%M:%S")
+
             current_commit = {
                 "hash": hash_full,
                 "shortHash": hash_short,
@@ -174,7 +171,7 @@ def parse_commits():
                 "deletions": 0
             }
             file_changes = []
-        
+
         elif line.strip() and current_commit:
             # This is a file stat line
             parts = line.split("\t")
@@ -192,13 +189,28 @@ def parse_commits():
                     })
                 except ValueError as exc:
                     logger.debug("ignoring malformed git numstat line %r: %s", line, exc)
-    
+
     # Don't forget the last commit
     if current_commit:
         current_commit["files"] = file_changes
         commits.append(current_commit)
-    
+
     return commits
+
+
+def parse_commits(repo_path: Path = REPO_PATH, cutoff_date: str = CUTOFF_DATE) -> list[dict]:
+    """Parse all commits since the cutoff date."""
+    log_format = "%H%x1f%h%x1f%s%x1f%ai%x1f%an"
+    log_output = run_git_command(
+        [
+            "log",
+            f"--since={cutoff_date}",
+            f"--pretty=format:{log_format}",
+            "--numstat",
+        ],
+        repo_path=repo_path,
+    )
+    return parse_commits_from_log(log_output)
 
 
 def compute_metrics(commits: list) -> dict:
