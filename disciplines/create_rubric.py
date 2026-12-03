@@ -9,16 +9,23 @@ Author: Kagami Analysis Framework
 Date: January 2026
 """
 
-from openpyxl import Workbook
-from openpyxl.styles import (
-    Font, Fill, PatternFill, Border, Side, Alignment,
-    NamedStyle, Protection
-)
-from openpyxl.utils import get_column_letter
-from openpyxl.formatting.rule import ColorScaleRule, FormulaRule
-from openpyxl.chart import BarChart, Reference
-from openpyxl.chart.label import DataLabelList
+import argparse
 from datetime import datetime
+from pathlib import Path
+
+DEFAULT_OUTPUT = Path(__file__).resolve().parent / "automation_assessment_rubric.xlsx"
+
+
+def _import_openpyxl():
+    try:
+        from openpyxl import Workbook
+        from openpyxl.chart import BarChart, Reference
+        from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    except ImportError as exc:
+        raise RuntimeError(
+            "openpyxl is required to generate Excel workbooks. Install with: pip install openpyxl"
+        ) from exc
+    return Workbook, BarChart, Reference, Alignment, Border, Font, PatternFill, Side
 
 # Assessment data based on rigorous analysis
 DISCIPLINES = [
@@ -260,7 +267,8 @@ DISCIPLINES = [
     }
 ]
 
-def create_rubric():
+def create_rubric(output_path: str | Path = DEFAULT_OUTPUT):
+    Workbook, BarChart, Reference, Alignment, Border, Font, PatternFill, Side = _import_openpyxl()
     wb = Workbook()
     
     # Define styles
@@ -319,8 +327,8 @@ def create_rubric():
         pct_cell.alignment = center_align
         
         ceiling = d.get('ceiling')
-        ceiling_cell = ws.cell(row=row, column=5, value=ceiling / 100 if ceiling else None)
-        if ceiling:
+        ceiling_cell = ws.cell(row=row, column=5, value=(ceiling / 100) if ceiling is not None else None)
+        if ceiling is not None:
             ceiling_cell.number_format = '0%'
         ceiling_cell.border = thin_border
         ceiling_cell.alignment = center_align
@@ -348,7 +356,7 @@ def create_rubric():
     ws.cell(row=avg_row, column=2).border = thin_border
     ws.cell(row=avg_row, column=3, value='').border = thin_border
     
-    avg_formula = f'=AVERAGE(D5:D{avg_row-1})'
+    avg_formula = f'=AVERAGE(D5:D{avg_row-1})' if DISCIPLINES else '=0'
     avg_cell = ws.cell(row=avg_row, column=4, value=avg_formula)
     avg_cell.number_format = '0%'
     avg_cell.font = subheader_font
@@ -544,10 +552,28 @@ def create_rubric():
     ws4.column_dimensions['C'].width = 40
     
     # Save
-    output_path = '/Users/schizodactyl/projects/art/disciplines/automation_assessment_rubric.xlsx'
-    wb.save(output_path)
-    print(f'Rubric saved to: {output_path}')
-    return output_path
+    resolved_output = Path(output_path).expanduser()
+    resolved_output.parent.mkdir(parents=True, exist_ok=True)
+    wb.save(resolved_output)
+    print(f'Rubric saved to: {resolved_output}')
+    return str(resolved_output)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description='Generate AI Workforce Automation Assessment Rubric workbook'
+    )
+    parser.add_argument(
+        '--output',
+        '-o',
+        type=Path,
+        default=DEFAULT_OUTPUT,
+        help='Output .xlsx path (default: disciplines/automation_assessment_rubric.xlsx)',
+    )
+    args = parser.parse_args(argv)
+    create_rubric(output_path=args.output)
+    return 0
+
 
 if __name__ == '__main__':
-    create_rubric()
+    raise SystemExit(main())

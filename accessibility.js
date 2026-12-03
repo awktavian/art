@@ -14,67 +14,97 @@
 
 (function() {
     'use strict';
-    
+
     const STORAGE_KEY = 'kagami_large_text';
-    
+    let fallbackLargeText = false;
+
+    function readLargeTextPref() {
+        try {
+            return localStorage.getItem(STORAGE_KEY) === 'true';
+        } catch {
+            return fallbackLargeText;
+        }
+    }
+
+    function writeLargeTextPref(enabled) {
+        fallbackLargeText = Boolean(enabled);
+        try {
+            localStorage.setItem(STORAGE_KEY, String(fallbackLargeText));
+        } catch {
+            // Private browsing / disabled storage — keep in-memory state.
+        }
+    }
+
+    function applyClasses(enabled) {
+        const next = Boolean(enabled);
+        if (document.documentElement) {
+            document.documentElement.classList.toggle('large-text', next);
+        }
+        if (document.body) {
+            document.body.classList.toggle('large-text', next);
+        }
+        const toggle = document.getElementById('font-toggle');
+        if (toggle) {
+            toggle.classList.toggle('large', next);
+            toggle.title = next ? 'Normal text size' : 'Increase text size';
+            toggle.setAttribute('aria-pressed', String(next));
+        }
+    }
+
+    function dispatchFontSizeEvent(enabled) {
+        if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent('kagami:fontsize', {
+                detail: { large: Boolean(enabled) }
+            }));
+        }
+    }
+
     // Apply large text immediately on page load (before DOMContentLoaded)
     // This prevents flash of small text
-    if (localStorage.getItem(STORAGE_KEY) === 'true') {
+    const initialLarge = readLargeTextPref();
+    fallbackLargeText = initialLarge;
+    if (initialLarge && document.documentElement) {
         document.documentElement.classList.add('large-text');
     }
-    
-    // Once DOM is ready, also add to body and set up toggle if present
-    document.addEventListener('DOMContentLoaded', function() {
-        const isLarge = localStorage.getItem(STORAGE_KEY) === 'true';
-        
-        if (isLarge) {
-            document.body.classList.add('large-text');
-        }
-        
-        // If there's a font toggle button, wire it up
+
+    function initAccessibilityDom() {
+        const isLarge = readLargeTextPref();
+        applyClasses(isLarge);
+
+        // If there's a font toggle button, wire it up once
         const fontToggle = document.getElementById('font-toggle');
-        if (fontToggle) {
-            if (isLarge) {
-                fontToggle.classList.add('large');
-                fontToggle.title = 'Normal text size';
+        if (fontToggle && !fontToggle.dataset?.kagamiAccessibilityBound) {
+            if (fontToggle.dataset) {
+                fontToggle.dataset.kagamiAccessibilityBound = 'true';
             }
-            
             fontToggle.addEventListener('click', function() {
-                const nowLarge = !document.body.classList.contains('large-text');
-                
-                document.documentElement.classList.toggle('large-text', nowLarge);
-                document.body.classList.toggle('large-text', nowLarge);
-                fontToggle.classList.toggle('large', nowLarge);
-                
-                localStorage.setItem(STORAGE_KEY, nowLarge);
-                fontToggle.title = nowLarge ? 'Normal text size' : 'Increase text size';
-                
-                // Dispatch event for pages that want to react
-                window.dispatchEvent(new CustomEvent('kagami:fontsize', { 
-                    detail: { large: nowLarge } 
-                }));
+                const currentlyLarge = document.body
+                    ? document.body.classList.contains('large-text')
+                    : Boolean(document.documentElement && document.documentElement.classList.contains('large-text'));
+                window.kagamiAccessibility.setLargeText(!currentlyLarge);
             });
         }
-    });
-    
+    }
+
     // Expose API for programmatic control
     window.kagamiAccessibility = {
         isLargeText: function() {
-            return localStorage.getItem(STORAGE_KEY) === 'true';
+            return readLargeTextPref();
         },
         setLargeText: function(enabled) {
-            localStorage.setItem(STORAGE_KEY, enabled);
-            document.documentElement.classList.toggle('large-text', enabled);
-            document.body.classList.toggle('large-text', enabled);
-            
-            const toggle = document.getElementById('font-toggle');
-            if (toggle) {
-                toggle.classList.toggle('large', enabled);
-                toggle.title = enabled ? 'Normal text size' : 'Increase text size';
-            }
+            const next = Boolean(enabled);
+            writeLargeTextPref(next);
+            applyClasses(next);
+            dispatchFontSizeEvent(next);
         },
         toggle: function() {
             this.setLargeText(!this.isLargeText());
         }
     };
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', initAccessibilityDom);
+    } else {
+        initAccessibilityDom();
+    }
 })();

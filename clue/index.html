@@ -639,27 +639,42 @@
                     const visits = visitEl ? visitEl.textContent : '?';
 
                     // Get secrets from localStorage
-                    const secrets = JSON.parse(localStorage.getItem('mansion_secrets') || '[]');
+                    let secrets = [];
+                    try {
+                        const parsed = JSON.parse(localStorage.getItem('mansion_secrets') || '[]');
+                        if (Array.isArray(parsed)) secrets = parsed.filter(s => typeof s === 'string');
+                    } catch {
+                        secrets = [];
+                    }
+
+                    const scrollMax = Math.max(1, (document.body ? document.body.scrollHeight : 0) - window.innerHeight);
+                    const scrollPct = Math.max(0, Math.min(100, Math.round((window.scrollY / scrollMax) * 100)));
 
                     return {
                         loading,
                         visible_section: visibleSection,
                         current_ending: currentEnding,
-                        modal_open: modalOpen,
+                        modal_open: Boolean(modalOpen),
                         visit_count: visits,
                         secrets_found: secrets,
-                        scroll_y: Math.round(window.scrollY),
-                        scroll_percent: Math.round((window.scrollY / Math.max(1, document.body.scrollHeight - window.innerHeight)) * 100),
+                        scroll_y: Math.round(window.scrollY || 0),
+                        scroll_percent: scrollPct,
                         total_characters: typeof CHARACTERS !== 'undefined' ? Object.keys(CHARACTERS).length : 0,
                         total_rooms: typeof ROOMS !== 'undefined' ? Object.keys(ROOMS).length : 0,
                         total_passages: typeof SECRET_PASSAGES !== 'undefined' ? SECRET_PASSAGES.length : 0,
                     };
                 }
 
+                const own = (map, key) => (
+                    map && typeof map === 'object' && typeof key === 'string' && Object.prototype.hasOwnProperty.call(map, key)
+                        ? map[key]
+                        : undefined
+                );
+
                 if (name === 'read_character') {
                     if (typeof CHARACTERS === 'undefined') return { error: 'Characters not loaded yet' };
-                    const c = CHARACTERS[args.key];
-                    if (!c) return { error: `Character "${args.key}" not found. Keys: ${Object.keys(CHARACTERS).join(', ')}` };
+                    const c = own(CHARACTERS, args && args.key);
+                    if (!c) return { error: `Character "${args && args.key}" not found. Keys: ${Object.keys(CHARACTERS).join(', ')}` };
                     return {
                         key: args.key,
                         name: c.name,
@@ -678,9 +693,9 @@
 
                 if (name === 'read_room') {
                     if (typeof ROOMS === 'undefined') return { error: 'Rooms not loaded yet' };
-                    const r = ROOMS[args.key];
-                    if (!r) return { error: `Room "${args.key}" not found. Keys: ${Object.keys(ROOMS).join(', ')}` };
-                    const character = r.character && CHARACTERS ? CHARACTERS[r.character] : null;
+                    const r = own(ROOMS, args && args.key);
+                    if (!r) return { error: `Room "${args && args.key}" not found. Keys: ${Object.keys(ROOMS).join(', ')}` };
+                    const character = r.character && typeof CHARACTERS !== 'undefined' ? own(CHARACTERS, r.character) : null;
                     return {
                         key: args.key,
                         name: r.name,
@@ -711,12 +726,17 @@
 
                 if (name === 'read_ending') {
                     if (typeof ENDINGS === 'undefined') return { error: 'Endings not loaded' };
-                    const e = ENDINGS[args.ending];
+                    const e = own(ENDINGS, args && args.ending);
                     if (!e) return { error: 'Ending not found' };
-                    // Strip HTML tags for text content
-                    const div = document.createElement('div');
-                    div.innerHTML = e.content;
-                    return { letter: args.ending, title: e.title, tagline: e.tagline, focus: e.focus, content_text: div.textContent.trim() };
+                    // Strip HTML tags safely without parsing into active DOM
+                    let contentText = '';
+                    if (typeof DOMParser === 'function') {
+                        const parsedDoc = new DOMParser().parseFromString(String(e.content || ''), 'text/html');
+                        contentText = (parsedDoc.body && parsedDoc.body.textContent ? parsedDoc.body.textContent : '').trim();
+                    } else {
+                        contentText = String(e.content || '').replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
+                    }
+                    return { letter: args.ending, title: e.title, tagline: e.tagline, focus: e.focus, content_text: contentText };
                 }
 
                 if (name === 'survey_all_characters') {
@@ -736,57 +756,50 @@
 
                 // ─── ACTION ───────────────────────────────────────────
                 if (name === 'scroll_to_section') {
-                    const el = document.getElementById(args.section);
-                    if (!el) return { error: `Section "${args.section}" not found` };
+                    const el = document.getElementById(args && args.section);
+                    if (!el) return { error: `Section "${args && args.section}" not found` };
                     el.scrollIntoView({ behavior: 'smooth', block: 'start' });
                     return { status: 'scrolling', target: args.section };
                 }
 
                 if (name === 'show_room_modal') {
                     if (typeof window.mansion !== 'undefined' && window.mansion.investigate) {
-                        window.mansion.investigate(args.room);
-                        return { status: 'opened', room: args.room };
+                        window.mansion.investigate(args && args.room);
+                        return { status: 'opened', room: args && args.room };
                     }
                     return { error: 'Mansion not initialized' };
                 }
 
                 if (name === 'show_character_modal') {
                     if (typeof window.mansion !== 'undefined' && window.mansion.suspect) {
-                        window.mansion.suspect(args.character);
-                        // Also programmatically open the modal
-                        const modalBody = document.getElementById('modal-body');
-                        const modal = document.querySelector('.modal');
-                        if (typeof CHARACTERS !== 'undefined' && CHARACTERS[args.character] && modalBody && modal) {
-                            const c = CHARACTERS[args.character];
-                            const quote = c.quotes[Math.floor(Math.random() * c.quotes.length)];
-                            const icons = { Spark: '🔥', Forge: '⚒️', Flow: '🌊', Nexus: '🔗', Beacon: '🗼', Grove: '🌿', Crystal: '💎', Kagami: '🏛️' };
-                            modalBody.innerHTML = `<div style="border-left:3px solid ${c.color};padding-left:1rem;"><div style="font-size:3rem;text-align:center;margin-bottom:1rem;">${icons[c.colony]||'✧'}</div><h3>${c.name}</h3><p style="opacity:0.6;">${c.colony} · ${c.basis} · ${c.catastrophe}</p><p><strong>Room:</strong> ${c.room}</p><p><strong>Role:</strong> ${c.role}</p><blockquote>"${quote}"</blockquote><p>${c.description}</p><p><code>${c.code}</code></p></div>`;
-                            modal.classList.add('active');
+                        const charKey = args && args.character;
+                        window.mansion.suspect(charKey);
+                        if (typeof window.mansion.showCharacter === 'function') {
+                            window.mansion.showCharacter(charKey);
                         }
-                        return { status: 'opened', character: args.character };
+                        return { status: 'opened', character: charKey };
                     }
                     return { error: 'Mansion not initialized' };
                 }
 
                 if (name === 'reveal_ending') {
+                    const endingKey = args && args.ending;
+                    const endingObj = typeof ENDINGS !== 'undefined' ? own(ENDINGS, endingKey) : undefined;
                     if (typeof window.mansion !== 'undefined' && window.mansion.ending) {
-                        window.mansion.ending(args.ending);
-                    } else {
-                        // Fallback: directly set
-                        if (typeof ENDINGS !== 'undefined' && ENDINGS[args.ending]) {
-                            const ec = document.getElementById('ending-content');
-                            if (ec) { ec.innerHTML = ENDINGS[args.ending].content; ec.classList.add('visible'); }
-                            document.documentElement.dataset.ending = args.ending;
-                        }
+                        window.mansion.ending(endingKey);
+                    } else if (endingObj) {
+                        const ec = document.getElementById('ending-content');
+                        if (ec) { ec.innerHTML = endingObj.content; ec.classList.add('visible'); }
+                        document.documentElement.dataset.ending = endingKey;
                     }
                     // Also scroll to endings
                     const endingsEl = document.getElementById('endings');
                     if (endingsEl) endingsEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
                     // Highlight the active button
                     document.querySelectorAll('.ending-btn').forEach(b => {
-                        b.classList.toggle('active', b.dataset.ending === args.ending);
+                        b.classList.toggle('active', b.dataset.ending === endingKey);
                     });
-                    return { status: 'revealed', ending: args.ending, tagline: typeof ENDINGS !== 'undefined' ? ENDINGS[args.ending]?.tagline : '' };
+                    return { status: 'revealed', ending: endingKey, tagline: endingObj ? endingObj.tagline : '' };
                 }
 
                 if (name === 'activate_secret') {

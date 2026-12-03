@@ -26,6 +26,18 @@ KAGAMI_ROOT = Path(os.environ.get("KAGAMI_ROOT", str(Path.home() / "projects" / 
 PACKAGES_DIR = KAGAMI_ROOT / "packages"
 APPS_DIR = KAGAMI_ROOT / "apps"
 
+SKIP_DIRS = frozenset({
+    "__pycache__",
+    "node_modules",
+    ".git",
+    "target",
+    "build",
+    "dist",
+    ".pytest_cache",
+    "venv",
+    ".venv",
+})
+
 # Language detection
 LANG_EXTENSIONS = {
     ".py": "python",
@@ -74,24 +86,40 @@ class Dependency:
     type: str = "import"  # import, ffi, websocket
 
 
+def is_excluded(file_path: Path, root: Path) -> bool:
+    """Return True if any path segment under root belongs to SKIP_DIRS."""
+    try:
+        rel_parts = file_path.relative_to(root).parts
+    except ValueError:
+        rel_parts = file_path.parts
+    return any(part in SKIP_DIRS for part in rel_parts)
+
+
 def count_lines(file_path: Path) -> int:
     """Count non-empty, non-comment lines in a file."""
     try:
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
             lines = f.readlines()
         count = 0
-        in_multiline = False
+        multiline_delim: str | None = None
         for line in lines:
             stripped = line.strip()
             if not stripped:
                 continue
-            # Skip comments
+            if multiline_delim is not None:
+                if multiline_delim in stripped:
+                    multiline_delim = None
+                continue
+            # Skip single-line comments
             if stripped.startswith("#") or stripped.startswith("//"):
                 continue
+            # Handle triple-quoted docstrings/comments (single-line and multi-line)
             if stripped.startswith('"""') or stripped.startswith("'''"):
-                in_multiline = not in_multiline
-                continue
-            if in_multiline:
+                delim = stripped[:3]
+                if stripped.count(delim) >= 2 and len(stripped) >= 6:
+                    # Single-line triple-quoted string/docstring
+                    continue
+                multiline_delim = delim
                 continue
             count += 1
         return count
@@ -108,11 +136,7 @@ def detect_language(path: Path) -> tuple[str, int, int]:
 
     for ext, lang in LANG_EXTENSIONS.items():
         for file_path in path.rglob(f"*{ext}"):
-            # Skip test files, vendored code, etc.
-            if any(skip in str(file_path) for skip in [
-                "__pycache__", "node_modules", ".git", "target",
-                "build", "dist", ".pytest_cache", "venv"
-            ]):
+            if not file_path.is_file() or is_excluded(file_path, path):
                 continue
             loc = count_lines(file_path)
             lang_counts[lang] += loc
@@ -123,12 +147,12 @@ def detect_language(path: Path) -> tuple[str, int, int]:
     if not lang_counts:
         return "mixed", 0, 0
 
-    primary_lang = max(lang_counts, key=lang_counts.get)
+    primary_lang = max(lang_counts, key=lambda k: (lang_counts[k], file_counts[k]))
     return primary_lang, total_loc, total_files
 
 
 def extract_python_imports(file_path: Path) -> list[str]:
-    """Extract import statements from a Python file."""
+    """Extract top-level import package names from a Python file."""
     imports = []
     try:
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
@@ -151,6 +175,39 @@ def extract_python_imports(file_path: Path) -> list[str]:
     except Exception as exc:
         logger.debug("failed to extract Python imports from %s: %s", file_path, exc)
     return imports
+
+
+def extract_python_core_imports(file_path: Path) -> list[str]:
+    """Extract kagami.core.<module> targets from a Python file."""
+    core_mods: list[str] = []
+    try:
+        with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
+            content = f.read()
+
+        try:
+            tree = ast.parse(content)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        parts = alias.name.split(".")
+                        if len(parts) >= 3 and parts[0] == "kagami" and parts[1] == "core":
+                            core_mods.append(parts[2])
+                elif isinstance(node, ast.ImportFrom):
+                    if node.module:
+                        parts = node.module.split(".")
+                        if len(parts) >= 3 and parts[0] == "kagami" and parts[1] == "core":
+                            core_mods.append(parts[2])
+                        elif parts == ["kagami", "core"]:
+                            for alias in node.names:
+                                core_mods.append(alias.name.split(".")[0])
+        except SyntaxError:
+            for match in re.finditer(
+                r"^(?:from|import)\s+kagami\.core\.(\w+)", content, re.MULTILINE
+            ):
+                core_mods.append(match.group(1))
+    except Exception as exc:
+        logger.debug("failed to extract core imports from %s: %s", file_path, exc)
+    return core_mods
 
 
 def extract_rust_imports(file_path: Path) -> list[str]:
@@ -177,7 +234,12 @@ def extract_swift_imports(file_path: Path) -> list[str]:
         with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
             content = f.read()
         for match in re.finditer(r"import\s+(Kagami\w*)", content):
-            imports.append(match.group(1).lower().replace("kagami", "kagami_"))
+            raw = match.group(1)
+            suffix = raw[len("Kagami"):]
+            if not suffix:
+                imports.append("kagami")
+            else:
+                imports.append(f"kagami_{suffix.lstrip('_').lower()}")
     except Exception as exc:
         logger.debug("failed to extract Swift imports from %s: %s", file_path, exc)
     return imports
@@ -197,15 +259,16 @@ def extract_kotlin_imports(file_path: Path) -> list[str]:
     return imports
 
 
-def analyze_packages() -> list[Package]:
+def analyze_packages(packages_dir: Path | None = None) -> list[Package]:
     """Analyze all packages in the packages directory."""
     packages = []
+    target_dir = packages_dir if packages_dir is not None else PACKAGES_DIR
 
-    if not PACKAGES_DIR.exists():
-        print(f"Warning: Packages directory not found at {PACKAGES_DIR}", file=sys.stderr)
+    if not target_dir.exists():
+        print(f"Warning: Packages directory not found at {target_dir}", file=sys.stderr)
         return packages
 
-    for pkg_path in sorted(PACKAGES_DIR.iterdir()):
+    for pkg_path in sorted(target_dir.iterdir()):
         if not pkg_path.is_dir():
             continue
         if pkg_path.name.startswith("."):
@@ -220,7 +283,7 @@ def analyze_packages() -> list[Package]:
 
         if pyproject.exists():
             try:
-                content = pyproject.read_text()
+                content = pyproject.read_text(encoding="utf-8", errors="ignore")
                 match = re.search(r'description\s*=\s*"([^"]+)"', content)
                 if match:
                     description = match.group(1)
@@ -228,7 +291,7 @@ def analyze_packages() -> list[Package]:
                 logger.debug("failed to read pyproject description from %s: %s", pyproject, exc)
         elif cargo.exists():
             try:
-                content = cargo.read_text()
+                content = cargo.read_text(encoding="utf-8", errors="ignore")
                 match = re.search(r'description\s*=\s*"([^"]+)"', content)
                 if match:
                     description = match.group(1)
@@ -242,7 +305,7 @@ def analyze_packages() -> list[Package]:
             if not src_dir.exists():
                 src_dir = pkg_path / "src" / pkg_path.name.replace("-", "_")
             if src_dir.exists():
-                for mod in src_dir.iterdir():
+                for mod in sorted(src_dir.iterdir()):
                     if mod.is_dir() and not mod.name.startswith("_"):
                         modules.append(mod.name)
 
@@ -262,15 +325,16 @@ def analyze_packages() -> list[Package]:
     return packages
 
 
-def analyze_apps() -> list[Package]:
+def analyze_apps(apps_dir: Path | None = None) -> list[Package]:
     """Analyze all apps in the apps directory."""
     apps = []
+    target_dir = apps_dir if apps_dir is not None else APPS_DIR
 
-    if not APPS_DIR.exists():
-        print(f"Warning: Apps directory not found at {APPS_DIR}", file=sys.stderr)
+    if not target_dir.exists():
+        print(f"Warning: Apps directory not found at {target_dir}", file=sys.stderr)
         return apps
 
-    for app_path in sorted(APPS_DIR.iterdir()):
+    for app_path in sorted(target_dir.iterdir()):
         if not app_path.is_dir():
             continue
         if app_path.name.startswith("."):
@@ -292,17 +356,18 @@ def analyze_apps() -> list[Package]:
     return apps
 
 
-def analyze_core_modules() -> list[Package]:
+def analyze_core_modules(packages_dir: Path | None = None) -> list[Package]:
     """Analyze core modules within the main kagami package."""
     modules = []
+    target_packages = packages_dir if packages_dir is not None else PACKAGES_DIR
 
-    core_path = PACKAGES_DIR / "kagami" / "core"
+    core_path = target_packages / "kagami" / "core"
     if not core_path.exists():
-        core_path = PACKAGES_DIR / "kagami" / "kagami" / "core"
+        core_path = target_packages / "kagami" / "kagami" / "core"
     if not core_path.exists():
-        core_path = PACKAGES_DIR / "kagami" / "src" / "kagami" / "core"
+        core_path = target_packages / "kagami" / "src" / "kagami" / "core"
     if not core_path.exists():
-        print(f"Warning: Core modules not found", file=sys.stderr)
+        print("Warning: Core modules not found", file=sys.stderr)
         return modules
 
     for mod_path in sorted(core_path.iterdir()):
@@ -318,7 +383,7 @@ def analyze_core_modules() -> list[Package]:
         init_file = mod_path / "__init__.py"
         if init_file.exists():
             try:
-                content = init_file.read_text()
+                content = init_file.read_text(encoding="utf-8", errors="ignore")
                 match = re.search(r'^"""([^"]+)"""', content, re.DOTALL)
                 if match:
                     description = match.group(1).strip().split("\n")[0]
@@ -353,13 +418,17 @@ def analyze_dependencies(packages: list[Package]) -> list[Dependency]:
         imports: list[str] = []
 
         for file_path in pkg.path.rglob("*.py"):
-            imports.extend(extract_python_imports(file_path))
+            if file_path.is_file() and not is_excluded(file_path, pkg.path):
+                imports.extend(extract_python_imports(file_path))
         for file_path in pkg.path.rglob("*.rs"):
-            imports.extend(extract_rust_imports(file_path))
+            if file_path.is_file() and not is_excluded(file_path, pkg.path):
+                imports.extend(extract_rust_imports(file_path))
         for file_path in pkg.path.rglob("*.swift"):
-            imports.extend(extract_swift_imports(file_path))
+            if file_path.is_file() and not is_excluded(file_path, pkg.path):
+                imports.extend(extract_swift_imports(file_path))
         for file_path in pkg.path.rglob("*.kt"):
-            imports.extend(extract_kotlin_imports(file_path))
+            if file_path.is_file() and not is_excluded(file_path, pkg.path):
+                imports.extend(extract_kotlin_imports(file_path))
 
         # Count imports to other kagami packages
         for imp in imports:
@@ -371,7 +440,7 @@ def analyze_dependencies(packages: list[Package]) -> list[Dependency]:
 
     return [
         Dependency(source=src, target=tgt, count=cnt)
-        for (src, tgt), cnt in deps.items()
+        for (src, tgt), cnt in sorted(deps.items())
         if cnt > 0
     ]
 
@@ -383,15 +452,16 @@ def analyze_core_dependencies(modules: list[Package]) -> list[Dependency]:
 
     for mod in modules:
         for file_path in mod.path.rglob("*.py"):
-            imports = extract_python_imports(file_path)
+            if not file_path.is_file() or is_excluded(file_path, mod.path):
+                continue
+            imports = extract_python_core_imports(file_path) + extract_python_imports(file_path)
             for imp in imports:
-                # Look for imports from kagami.core.xxx
                 if imp in mod_names and imp != mod.id:
                     deps[(mod.id, imp)] += 1
 
     return [
         Dependency(source=src, target=tgt, count=cnt)
-        for (src, tgt), cnt in deps.items()
+        for (src, tgt), cnt in sorted(deps.items())
         if cnt > 0
     ]
 
@@ -409,32 +479,20 @@ def compute_hierarchical_layout(
     import math
     import random
 
-    random.seed(42)  # Deterministic
+    if not nodes:
+        return {}
 
-    # Build adjacency
-    adj: dict[str, set[str]] = defaultdict(set)
-    node_ids = {n["id"] for n in nodes}
-
-    for edge in edges:
-        if edge["source"] in node_ids and edge["target"] in node_ids:
-            adj[edge["source"]].add(edge["target"])
-            adj[edge["target"]].add(edge["source"])
-
-    # Initialize positions in a grid-like pattern with some randomness
-    n_nodes = len(nodes)
-    cols = max(1, int(math.ceil(math.sqrt(n_nodes * width / height))))
-    rows = max(1, int(math.ceil(n_nodes / cols)))
-
-    cell_width = width / (cols + 1)
-    cell_height = height / (rows + 1)
+    safe_width = max(1.0, float(width))
+    safe_height = max(1.0, float(height))
+    rng = random.Random(42)  # Deterministic without mutating global RNG
 
     # Sort nodes by LOC for visual hierarchy (largest first, in center)
-    sorted_nodes = sorted(nodes, key=lambda x: -x.get("loc", 0))
+    sorted_nodes = sorted(nodes, key=lambda x: (-x.get("loc", 0), str(x.get("id", ""))))
 
     positions: dict[str, dict] = {}
 
     # Place nodes in a spiral pattern from center
-    cx, cy = width / 2, height / 2
+    cx, cy = safe_width / 2, safe_height / 2
     for i, node in enumerate(sorted_nodes):
         if i == 0:
             # Largest node in center
@@ -447,12 +505,15 @@ def compute_hierarchical_layout(
             y = cy + math.sin(angle) * radius
 
         # Add small randomness
-        x += random.uniform(-20, 20)
-        y += random.uniform(-20, 20)
+        x += rng.uniform(-20, 20)
+        y += rng.uniform(-20, 20)
 
         positions[node["id"]] = {"x": x, "y": y}
 
     # Run force simulation to spread out
+    margin_x = min(80.0, safe_width / 4.0)
+    margin_y = min(80.0, safe_height / 4.0)
+
     for iteration in range(150):
         alpha = 1.0 - (iteration / 150)
 
@@ -467,19 +528,18 @@ def compute_hierarchical_layout(
 
                 dx = p2["x"] - p1["x"]
                 dy = p2["y"] - p1["y"]
-                dist = math.sqrt(dx * dx + dy * dy) or 1
+                dist = math.sqrt(dx * dx + dy * dy) or 1.0
 
                 # Strong repulsion, especially for nearby nodes
                 min_dist = 100
                 if dist < min_dist * 2:
                     force = (min_dist * 2 - dist) * 0.3 * alpha
-                    if dist > 0:
-                        fx = (dx / dist) * force
-                        fy = (dy / dist) * force
-                        p1["x"] -= fx
-                        p1["y"] -= fy
-                        p2["x"] += fx
-                        p2["y"] += fy
+                    fx = (dx / dist) * force
+                    fy = (dy / dist) * force
+                    p1["x"] -= fx
+                    p1["y"] -= fy
+                    p2["x"] += fx
+                    p2["y"] += fy
 
         # Attraction along edges
         for edge in edges:
@@ -491,31 +551,29 @@ def compute_hierarchical_layout(
 
             dx = p2["x"] - p1["x"]
             dy = p2["y"] - p1["y"]
-            dist = math.sqrt(dx * dx + dy * dy) or 1
+            dist = math.sqrt(dx * dx + dy * dy) or 1.0
 
             # Pull connected nodes together, but not too close
             target_dist = 180
             force = (dist - target_dist) * 0.02 * alpha
-            if dist > 0:
-                fx = (dx / dist) * force
-                fy = (dy / dist) * force
-                p1["x"] += fx
-                p1["y"] += fy
-                p2["x"] -= fx
-                p2["y"] -= fy
+            fx = (dx / dist) * force
+            fy = (dy / dist) * force
+            p1["x"] += fx
+            p1["y"] += fy
+            p2["x"] -= fx
+            p2["y"] -= fy
 
         # Soft boundary constraint
-        margin = 80
         for node in sorted_nodes:
             p = positions[node["id"]]
-            if p["x"] < margin:
-                p["x"] += (margin - p["x"]) * 0.1
-            if p["x"] > width - margin:
-                p["x"] -= (p["x"] - (width - margin)) * 0.1
-            if p["y"] < margin:
-                p["y"] += (margin - p["y"]) * 0.1
-            if p["y"] > height - margin:
-                p["y"] -= (p["y"] - (height - margin)) * 0.1
+            if p["x"] < margin_x:
+                p["x"] += (margin_x - p["x"]) * 0.1
+            if p["x"] > safe_width - margin_x:
+                p["x"] -= (p["x"] - (safe_width - margin_x)) * 0.1
+            if p["y"] < margin_y:
+                p["y"] += (margin_y - p["y"]) * 0.1
+            if p["y"] > safe_height - margin_y:
+                p["y"] -= (p["y"] - (safe_height - margin_y)) * 0.1
 
     return positions
 
@@ -609,24 +667,46 @@ def generate_output(
     }
 
 
-def main():
+def resolve_output_path(output_arg: str) -> Path:
+    """Resolve output path: bare filenames land beside this script, paths are respected as given."""
+    candidate = Path(output_arg).expanduser()
+    if candidate.is_absolute() or len(candidate.parts) > 1:
+        return candidate
+    return Path(__file__).resolve().parent / candidate
+
+
+def main(argv: list[str] | None = None) -> int:
     """Main entry point."""
     import argparse
 
     parser = argparse.ArgumentParser(description="Kagami Architecture Analyzer")
-    parser.add_argument("--output", "-o", default="arch-data.json", help="Output file")
-    args = parser.parse_args()
+    parser.add_argument(
+        "--root",
+        "-r",
+        default=str(KAGAMI_ROOT),
+        help="Path to the Kagami repository root (default: $KAGAMI_ROOT or ~/projects/kagami)",
+    )
+    parser.add_argument("--output", "-o", default="arch-data.json", help="Output file path")
+    args = parser.parse_args(argv)
 
-    print(f"Analyzing Kagami codebase at {KAGAMI_ROOT}...", file=sys.stderr)
+    root = Path(args.root).expanduser().resolve()
+    if not root.exists():
+        print(f"Error: Kagami root directory not found at {root}", file=sys.stderr)
+        return 1
+
+    packages_dir = root / "packages"
+    apps_dir = root / "apps"
+
+    print(f"Analyzing Kagami codebase at {root}...", file=sys.stderr)
 
     # Analyze everything
-    packages = analyze_packages()
+    packages = analyze_packages(packages_dir)
     print(f"  Found {len(packages)} packages", file=sys.stderr)
 
-    apps = analyze_apps()
+    apps = analyze_apps(apps_dir)
     print(f"  Found {len(apps)} apps", file=sys.stderr)
 
-    core_modules = analyze_core_modules()
+    core_modules = analyze_core_modules(packages_dir)
     print(f"  Found {len(core_modules)} core modules", file=sys.stderr)
 
     pkg_deps = analyze_dependencies(packages + apps)
@@ -639,8 +719,9 @@ def main():
     output = generate_output(packages, apps, core_modules, pkg_deps, core_deps)
 
     # Write to file
-    output_path = Path(__file__).parent / args.output
-    with open(output_path, "w") as f:
+    output_path = resolve_output_path(args.output)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(output_path, "w", encoding="utf-8") as f:
         json.dump(output, f, indent=2)
 
     print(f"Output written to {output_path}", file=sys.stderr)
@@ -653,7 +734,8 @@ def main():
         "totalLoc": output["meta"]["totalLoc"],
         "dependencies": len(pkg_deps) + len(core_deps)
     }, indent=2))
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
