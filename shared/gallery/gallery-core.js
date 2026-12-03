@@ -34,6 +34,31 @@ const DEFAULT_CONFIG = {
     }
 };
 
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function safeProductUrl(raw) {
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    try {
+        const base = typeof window !== 'undefined' && window.location?.origin
+            ? window.location.origin
+            : 'https://awktavian.github.io';
+        const parsed = new URL(raw, base);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            return parsed.href;
+        }
+    } catch {
+        return null;
+    }
+    return null;
+}
+
 // === KagamiGallery Class ===
 class KagamiGallery {
     constructor(config = {}) {
@@ -49,6 +74,7 @@ class KagamiGallery {
         await this.loadData();
         this.renderProducts();
         this.renderLikedItems();
+        this.initializeHearts();
         this.initializeNavigation();
         this.initializeModal();
         this.initializeDoubleTap();
@@ -76,7 +102,15 @@ class KagamiGallery {
     async loadData() {
         try {
             const response = await fetch(this.config.dataUrl);
-            this.data = await response.json();
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
+            }
+            const raw = await response.json();
+            this.data = {
+                meta: raw?.meta && typeof raw.meta === 'object' ? raw.meta : {},
+                categories: Array.isArray(raw?.categories) ? raw.categories : [],
+                products: Array.isArray(raw?.products) ? raw.products : []
+            };
         } catch (error) {
             console.error('Failed to load gallery data:', error);
             this.data = { products: [], meta: {}, categories: [] };
@@ -85,58 +119,67 @@ class KagamiGallery {
 
     // === Rendering ===
     renderProducts() {
-        const categories = this.data.categories || [];
+        const categories = this.data?.categories || [];
+        const allGrids = Array.from(document.querySelectorAll(this.config.selectors.productsGrid));
 
         categories.forEach(category => {
-            const grid = document.querySelector(`${this.config.selectors.productsGrid}[data-category="${category}"]`);
+            const grid = allGrids.find(el => el.dataset?.category === String(category))
+                || document.querySelector(`${this.config.selectors.productsGrid}[data-category="${CSS?.escape ? CSS.escape(category) : category}"]`);
             if (!grid) return;
 
-            const products = this.data.products.filter(p => p.category === category);
+            const products = (this.data?.products || []).filter(p => p.category === category);
             grid.innerHTML = products.map(p => this.createProductCard(p)).join('');
         });
     }
 
     createProductCard(product) {
         const isLiked = this.getLikedStatus(product.id) || product.liked;
-        const isCenterpiece = product.is_centerpiece;
+        const isCenterpiece = Boolean(product.is_centerpiece);
+        const idAttr = escapeHtml(product.id);
+        const nameHtml = escapeHtml(product.name);
+        const brandHtml = escapeHtml(product.brand);
+        const descHtml = escapeHtml(product.description || '');
+        const priceHtml = escapeHtml(product.price_display || '');
         const imagePath = product.local_image
             ? `${this.config.imagesPath}${product.local_image}`
             : '';
 
         const badgeHTML = product.badge
-            ? `<span class="product-badge ${isCenterpiece ? 'centerpiece-badge' : ''}">${product.badge}</span>`
+            ? `<span class="product-badge ${isCenterpiece ? 'centerpiece-badge' : ''}">${escapeHtml(product.badge)}</span>`
             : '';
 
         const heartHTML = `
             <button class="heart-btn ${isLiked ? 'active' : ''}"
+                type="button"
                 data-action="heart"
-                data-product-id="${product.id}"
+                data-product-id="${idAttr}"
                 aria-label="${isLiked ? 'Remove from favorites' : 'Add to favorites'}">
                 <span class="heart-icon">${isLiked ? '❤️' : '🤍'}</span>
             </button>`;
 
         const imageHTML = imagePath
-            ? `<img class="product-image" src="${imagePath}" alt="${product.name}" loading="lazy">`
+            ? `<img class="product-image" src="${escapeHtml(imagePath)}" alt="${nameHtml}" loading="lazy">`
             : `<div class="product-image placeholder-image">${this.getPlaceholderEmoji(product.category)}</div>`;
 
-        const productLink = product.product_url
-            ? `<a href="${product.product_url}" target="_blank" rel="noopener" class="product-link">View →</a>`
+        const safeUrl = safeProductUrl(product.product_url);
+        const productLink = safeUrl
+            ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" class="product-link">View →</a>`
             : '';
 
         return `
             <article class="product-card ${isCenterpiece ? 'centerpiece' : ''} ${isLiked ? 'is-liked' : ''} reveal"
-                     data-product-id="${product.id}">
+                     data-product-id="${idAttr}">
                 <div class="product-image-container">
                     ${imageHTML}
                     ${badgeHTML}
                     ${heartHTML}
                 </div>
                 <div class="product-content">
-                    <span class="product-brand">${product.brand}</span>
-                    <h3 class="product-name">${product.name}</h3>
-                    <p class="product-description">${product.description || ''}</p>
+                    <span class="product-brand">${brandHtml}</span>
+                    <h3 class="product-name">${nameHtml}</h3>
+                    <p class="product-description">${descHtml}</p>
                     <div class="product-footer">
-                        <span class="product-price">${product.price_display || ''}</span>
+                        <span class="product-price">${priceHtml}</span>
                         ${productLink}
                     </div>
                 </div>
@@ -187,16 +230,35 @@ class KagamiGallery {
     }
 
     // === Hearts / Likes System ===
+    initializeHearts() {
+        document.addEventListener('click', (e) => {
+            const heartBtn = e.target.closest('.heart-btn');
+            if (!heartBtn) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const productId = heartBtn.dataset.productId
+                || heartBtn.closest('.product-card')?.dataset.productId;
+            if (productId) {
+                this.toggleHeart(productId);
+            }
+        });
+    }
+
     getLikedItems() {
         try {
-            return JSON.parse(localStorage.getItem(this.config.storageKey)) || [];
+            const parsed = JSON.parse(localStorage.getItem(this.config.storageKey));
+            return Array.isArray(parsed) ? parsed : [];
         } catch {
             return [];
         }
     }
 
     saveLikedItems(likedIds) {
-        localStorage.setItem(this.config.storageKey, JSON.stringify(likedIds));
+        try {
+            localStorage.setItem(this.config.storageKey, JSON.stringify(likedIds));
+        } catch (error) {
+            console.warn('Could not save liked items:', error);
+        }
     }
 
     getLikedStatus(productId) {
@@ -204,7 +266,7 @@ class KagamiGallery {
     }
 
     toggleHeart(productId) {
-        const product = this.data.products.find(p => p.id === productId);
+        const product = (this.data?.products || []).find(p => p.id === productId);
         if (!product) return;
 
         const likedIds = this.getLikedItems();
@@ -226,8 +288,9 @@ class KagamiGallery {
     }
 
     updateHeartUI(productId, isLiked) {
-        // Update all cards with this product ID (may appear in multiple places)
-        document.querySelectorAll(`[data-product-id="${productId}"]`).forEach(card => {
+        // Update all cards with this product ID without raw CSS selector interpolation
+        document.querySelectorAll('.product-card').forEach(card => {
+            if (card.dataset?.productId !== String(productId)) return;
             const heartBtn = card.querySelector('.heart-btn');
             const heartIcon = card.querySelector('.heart-icon');
 
@@ -247,7 +310,11 @@ class KagamiGallery {
     }
 
     createHeartBurst(element) {
-        if (!element) return;
+        if (!element || this.config.enableParticles === false) return;
+        if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches) {
+            return;
+        }
+        if (typeof element.getBoundingClientRect !== 'function' || !document.body?.appendChild) return;
         const rect = element.getBoundingClientRect();
         const hearts = ['❤️', '💕', '💗', '💖', '✨'];
 
@@ -361,19 +428,21 @@ class KagamiGallery {
         });
 
         // Scroll spy
-        const sections = document.querySelectorAll('.category-section');
-        const observer = new IntersectionObserver((entries) => {
-            entries.forEach(entry => {
-                if (entry.isIntersecting) {
-                    const id = entry.target.id;
-                    navLinks.forEach(link => {
-                        link.classList.toggle('active', link.dataset.category === id);
-                    });
-                }
-            });
-        }, { threshold: 0.3 });
+        if (typeof IntersectionObserver !== 'undefined') {
+            const sections = document.querySelectorAll('.category-section');
+            const observer = new IntersectionObserver((entries) => {
+                entries.forEach(entry => {
+                    if (entry.isIntersecting) {
+                        const id = entry.target.id;
+                        navLinks.forEach(link => {
+                            link.classList.toggle('active', link.dataset.category === id);
+                        });
+                    }
+                });
+            }, { threshold: 0.3 });
 
-        sections.forEach(section => observer.observe(section));
+            sections.forEach(section => observer.observe(section));
+        }
     }
 
     // === Modal ===
@@ -416,10 +485,10 @@ class KagamiGallery {
     }
 
     openModal(productId) {
-        const product = this.data.products.find(p => p.id === productId);
-        if (!product) return;
-
+        const product = (this.data?.products || []).find(p => p.id === productId);
         const modal = document.querySelector(this.config.selectors.modal);
+        if (!product || !modal) return;
+
         modal.dataset.currentProductId = productId;
 
         // Populate
@@ -428,18 +497,34 @@ class KagamiGallery {
             if (el) el.textContent = content;
         };
 
-        setContent('.modal-brand', product.brand);
-        setContent('.modal-title', product.name);
+        setContent('.modal-brand', product.brand || '');
+        setContent('.modal-title', product.name || '');
         setContent('.modal-description', product.description || '');
         setContent('.modal-price', product.price_display || '');
 
         const link = modal.querySelector('.modal-link');
-        if (link) link.href = product.product_url || '#';
+        if (link) {
+            const safeUrl = safeProductUrl(product.product_url);
+            if (safeUrl) {
+                link.href = safeUrl;
+                link.hidden = false;
+            } else {
+                link.removeAttribute('href');
+                link.hidden = true;
+            }
+        }
 
         const img = modal.querySelector('.modal-image');
-        if (img && product.local_image) {
-            img.src = `${this.config.imagesPath}${product.local_image}`;
-            img.alt = product.name;
+        if (img) {
+            if (product.local_image) {
+                img.src = `${this.config.imagesPath}${product.local_image}`;
+                img.alt = product.name || '';
+                img.hidden = false;
+            } else {
+                img.removeAttribute('src');
+                img.alt = '';
+                img.hidden = true;
+            }
         }
 
         // Meta
@@ -454,7 +539,7 @@ class KagamiGallery {
                 return;
             }
             el.hidden = false;
-            el.innerHTML = `<strong>${label}:</strong> ${value}`;
+            el.innerHTML = `<strong>${escapeHtml(label)}:</strong> ${escapeHtml(value)}`;
         };
 
         setMeta('.modal-maker', 'Maker', product.maker);
@@ -474,15 +559,20 @@ class KagamiGallery {
     navigateModal(direction) {
         const modal = document.querySelector(this.config.selectors.modal);
         const currentId = modal?.dataset.currentProductId;
-        if (!currentId) return;
+        const products = this.data?.products || [];
+        if (!currentId || products.length === 0) return;
 
-        const currentIndex = this.data.products.findIndex(p => p.id === currentId);
-        const newIndex = (currentIndex + direction + this.data.products.length) % this.data.products.length;
-        this.openModal(this.data.products[newIndex].id);
+        const currentIndex = products.findIndex(p => p.id === currentId);
+        if (currentIndex === -1) return;
+
+        const len = products.length;
+        const newIndex = ((currentIndex + direction) % len + len) % len;
+        this.openModal(products[newIndex].id);
     }
 
     // === Scroll Reveal ===
     initializeScrollReveal() {
+        if (typeof IntersectionObserver === 'undefined') return;
         const observer = new IntersectionObserver((entries) => {
             entries.forEach((entry, index) => {
                 if (entry.isIntersecting) {
@@ -502,7 +592,7 @@ class KagamiGallery {
         const footer = document.querySelector(this.config.selectors.footerDetails);
         if (!footer || !this.data) return;
 
-        const total = this.data.products.length;
+        const total = (this.data.products || []).length;
         const liked = this.getLikedItems().length;
         const recipient = this.data.meta?.recipient || 'You';
 
@@ -513,8 +603,10 @@ class KagamiGallery {
 
 // === Export ===
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = { KagamiGallery, DEFAULT_CONFIG };
+    module.exports = { KagamiGallery, DEFAULT_CONFIG, escapeHtml, safeProductUrl };
 }
 
 // Global export for non-module usage
-window.KagamiGallery = KagamiGallery;
+if (typeof window !== 'undefined') {
+    window.KagamiGallery = KagamiGallery;
+}

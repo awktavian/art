@@ -130,6 +130,15 @@ export function sitemapEntries({ pages, fileSet, read }) {
   };
 }
 
+export function escapeXml(value) {
+  return String(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
 export function buildSitemap({ pages, fileSet, read }) {
   const { entries } = sitemapEntries({ pages, fileSet, read });
   const stamps = lastmodsFor(entries.map((entry) => entry.file));
@@ -137,8 +146,8 @@ export function buildSitemap({ pages, fileSet, read }) {
     const stamp = stamps.get(file);
     return [
       "  <url>",
-      `    <loc>${url}</loc>`,
-      ...(stamp ? [`    <lastmod>${stamp}</lastmod>`] : []),
+      `    <loc>${escapeXml(url)}</loc>`,
+      ...(stamp ? [`    <lastmod>${escapeXml(stamp)}</lastmod>`] : []),
       "  </url>",
     ].join("\n");
   });

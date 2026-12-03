@@ -242,19 +242,36 @@ export function inspectPagesRepo({ repoDir = ROOT } = {}) {
   return violations;
 }
 
-function parseArgv(argv) {
+export function parseArgv(argv) {
   let repoDir = ROOT;
   for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === "--repo") {
+    const arg = argv[i];
+    if (arg === "--repo") {
+      const next = argv[i + 1];
+      if (!next || next.startsWith("-")) {
+        throw new Error("--repo requires a directory path argument");
+      }
       i += 1;
-      repoDir = resolve(argv[i] ?? ROOT);
+      repoDir = resolve(next);
+    } else if (arg.startsWith("--repo=")) {
+      const val = arg.slice("--repo=".length);
+      if (!val) {
+        throw new Error("--repo= requires a non-empty directory path");
+      }
+      repoDir = resolve(val);
     }
   }
   return { repoDir };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const { repoDir } = parseArgv(process.argv.slice(2));
+  let repoDir;
+  try {
+    ({ repoDir } = parseArgv(process.argv.slice(2)));
+  } catch (error) {
+    process.stderr.write(`pages-deploy-invariants: ${error.message}\n`);
+    process.exit(2);
+  }
   let violations;
   try {
     violations = inspectPagesRepo({ repoDir });

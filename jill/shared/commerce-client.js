@@ -49,12 +49,92 @@ const CommerceClient = (() => {
   let _syncQueue = [];
   let _initialized = false;
 
+  function _defaultGallery() {
+    if (typeof window !== 'undefined' && window.location?.pathname) {
+      const seg = window.location.pathname.split('/').filter(Boolean).pop();
+      if (seg) return seg;
+    }
+    return 'gallery';
+  }
+
+  function _toPriceCents(price) {
+    return typeof price === 'number' && Number.isFinite(price)
+      ? Math.round(price * 100)
+      : null;
+  }
+
+  function _applyLocalOperation(op) {
+    if (!op || !op.action) return;
+    if (op.action === 'wishlist_add') {
+      const id = op.data?.product_id || op.data?.id;
+      if (id) _hearts.add(id);
+    } else if (op.action === 'wishlist_remove') {
+      const id = op.data?.product_id || op.data?.id;
+      if (id) _hearts.delete(id);
+    } else if (op.action === 'order_update') {
+      const orderId = op.data?.order_id;
+      const order = _orders.find(o => o.id === orderId);
+      if (order) {
+        order.status = op.data.status;
+        order.updated_at = op.data.updated_at || new Date().toISOString();
+        if (op.data.tracking_number) order.tracking_number = op.data.tracking_number;
+        if (op.data.carrier) order.carrier = op.data.carrier;
+      }
+    }
+  }
+
+  async function _sendOperation(op) {
+    switch (op.action) {
+      case 'wishlist_add': {
+        const productData = op.data || {};
+        const productId = productData.product_id || productData.id;
+        await _fetchWithTimeout(`${API_BASE}/wishlist`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            identity_id: IDENTITY_ID,
+            product_id: productId,
+            brand: productData.brand,
+            item_name: productData.name || productData.item_name,
+            price_cents: _toPriceCents(productData.price),
+            product_url: productData.product_url,
+            image_url: productData.image_url || productData.image,
+            source_gallery: productData.source_gallery || _defaultGallery(),
+          }),
+        });
+        break;
+      }
+      case 'wishlist_remove': {
+        const productId = op.data?.product_id || op.data?.id;
+        await _fetchWithTimeout(
+          `${API_BASE}/wishlist/${encodeURIComponent(productId)}?identity_id=${IDENTITY_ID}`,
+          { method: 'DELETE' }
+        );
+        break;
+      }
+      case 'order_update': {
+        const { order_id: orderId, status, ...rest } = op.data || {};
+        await _fetchWithTimeout(`${API_BASE}/orders/${encodeURIComponent(orderId)}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            status,
+            ...rest,
+          }),
+        });
+        break;
+      }
+    }
+  }
+
   // =========================================================================
   // INITIALIZATION
   // =========================================================================
 
   async function initialize() {
-    if (_initialized) return;
+    if (_initialized) {
+      return { online: _isOnline, hearts: [..._hearts], orders: _orders };
+    }
 
     // localStorage is the store of record, so it is read first and always.
     _loadFromLocalStorage();
@@ -70,9 +150,13 @@ const CommerceClient = (() => {
       const url = `${API_BASE}/sync/state?identity_id=${IDENTITY_ID}`;
       try {
         const state = await _fetchWithTimeout(url);
-        if (state && state.wishlist) {
-          _hearts = new Set(state.wishlist.map(w => w.product_id));
-          _orders = state.orders || [];
+        if (state && Array.isArray(state.wishlist)) {
+          _hearts = new Set(state.wishlist.map(w => w.product_id).filter(Boolean));
+          _orders = Array.isArray(state.orders) ? state.orders : [];
+          // Preserve offline mutations queued before this sync before flushing them.
+          for (const op of _syncQueue) {
+            _applyLocalOperation(op);
+          }
           _isOnline = true;
           _remoteStatus = 'online';
           _remoteDetail = API_BASE;
@@ -105,58 +189,50 @@ const CommerceClient = (() => {
   // =========================================================================
 
   async function addToWishlist(productData) {
+    if (!productData || typeof productData !== 'object') return false;
     const productId = productData.product_id || productData.id;
+    if (!productId) return false;
+
     _hearts.add(productId);
     _saveToLocalStorage();
 
+    const op = { action: 'wishlist_add', data: { ...productData, product_id: productId } };
     if (_isOnline) {
       try {
-        await _fetchWithTimeout(`${API_BASE}/wishlist`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            identity_id: IDENTITY_ID,
-            product_id: productId,
-            brand: productData.brand,
-            item_name: productData.name || productData.item_name,
-            price_cents: productData.price ? productData.price * 100 : null,
-            product_url: productData.product_url,
-            image_url: productData.image_url || productData.image,
-            source_gallery: productData.source_gallery || window.location.pathname.split('/').pop(),
-          }),
-        });
+        await _sendOperation(op);
       } catch (e) {
-        _queueOperation({ action: 'wishlist_add', data: productData });
+        _queueOperation(op);
       }
     } else {
-      _queueOperation({ action: 'wishlist_add', data: productData });
+      _queueOperation(op);
     }
 
     return true;
   }
 
   async function removeFromWishlist(productId) {
+    if (!productId) return false;
     _hearts.delete(productId);
     _saveToLocalStorage();
 
+    const op = { action: 'wishlist_remove', data: { product_id: productId } };
     if (_isOnline) {
       try {
-        await _fetchWithTimeout(
-          `${API_BASE}/wishlist/${encodeURIComponent(productId)}?identity_id=${IDENTITY_ID}`,
-          { method: 'DELETE' }
-        );
+        await _sendOperation(op);
       } catch (e) {
-        _queueOperation({ action: 'wishlist_remove', data: { product_id: productId } });
+        _queueOperation(op);
       }
     } else {
-      _queueOperation({ action: 'wishlist_remove', data: { product_id: productId } });
+      _queueOperation(op);
     }
 
     return true;
   }
 
   async function toggleWishlist(productData) {
+    if (!productData || typeof productData !== 'object') return false;
     const productId = productData.product_id || productData.id;
+    if (!productId) return false;
     if (_hearts.has(productId)) {
       await removeFromWishlist(productId);
       return false;
@@ -207,21 +283,15 @@ const CommerceClient = (() => {
     _saveToLocalStorage();
 
     // Sync to API
+    const op = { action: 'order_update', data: { order_id: orderId, status: newStatus, ...options } };
     if (_isOnline) {
       try {
-        await _fetchWithTimeout(`${API_BASE}/orders/${orderId}`, {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            status: newStatus,
-            ...options,
-          }),
-        });
+        await _sendOperation(op);
       } catch (e) {
-        _queueOperation({ action: 'order_update', data: { order_id: orderId, status: newStatus, ...options } });
+        _queueOperation(op);
       }
     } else {
-      _queueOperation({ action: 'order_update', data: { order_id: orderId, status: newStatus, ...options } });
+      _queueOperation(op);
     }
 
     return order;
@@ -240,6 +310,8 @@ const CommerceClient = (() => {
         const response = await _fetchWithTimeout(`${API_BASE}/sync/state?identity_id=${IDENTITY_ID}`);
         if (response) {
           _isOnline = true;
+          _remoteStatus = 'online';
+          _remoteDetail = API_BASE;
         }
       } catch (e) {
         _remoteStatus = 'unreachable';
@@ -270,12 +342,14 @@ const CommerceClient = (() => {
     if (!API_BASE) return null;
     try {
       const data = await _fetchWithTimeout(
-        `${API_BASE}/sync/hydrate?identity_id=${IDENTITY_ID}&gallery=${window.location.pathname.split('/').pop()}`
+        `${API_BASE}/sync/hydrate?identity_id=${IDENTITY_ID}&gallery=${encodeURIComponent(_defaultGallery())}`
       );
       if (data) {
-        _hearts = new Set(data.hearts || []);
-        _orders = data.orders || [];
+        _hearts = new Set(Array.isArray(data.hearts) ? data.hearts : []);
+        _orders = Array.isArray(data.orders) ? data.orders : [];
         _isOnline = true;
+        _remoteStatus = 'online';
+        _remoteDetail = API_BASE;
         _saveToLocalStorage();
         return data;
       }
@@ -291,15 +365,21 @@ const CommerceClient = (() => {
 
   function _loadFromLocalStorage() {
     try {
-      const hearts = localStorage.getItem(LS_HEARTS_KEY);
-      _hearts = hearts ? new Set(JSON.parse(hearts)) : new Set();
+      const heartsRaw = localStorage.getItem(LS_HEARTS_KEY);
+      const parsedHearts = heartsRaw ? JSON.parse(heartsRaw) : [];
+      _hearts = Array.isArray(parsedHearts) ? new Set(parsedHearts) : new Set();
 
-      const orders = localStorage.getItem(LS_ORDERS_KEY);
-      _orders = orders ? JSON.parse(orders) : [];
+      const ordersRaw = localStorage.getItem(LS_ORDERS_KEY);
+      const parsedOrders = ordersRaw ? JSON.parse(ordersRaw) : [];
+      _orders = Array.isArray(parsedOrders) ? parsedOrders : [];
 
-      const queue = localStorage.getItem(LS_SYNC_QUEUE_KEY);
-      _syncQueue = queue ? JSON.parse(queue) : [];
+      const queueRaw = localStorage.getItem(LS_SYNC_QUEUE_KEY);
+      const parsedQueue = queueRaw ? JSON.parse(queueRaw) : [];
+      _syncQueue = Array.isArray(parsedQueue) ? parsedQueue : [];
     } catch (e) {
+      _hearts = new Set();
+      _orders = [];
+      _syncQueue = [];
       console.warn('Failed to load from localStorage:', e);
     }
   }
@@ -334,19 +414,9 @@ const CommerceClient = (() => {
 
     for (const op of queue) {
       try {
-        switch (op.action) {
-          case 'wishlist_add':
-            await addToWishlist(op.data);
-            break;
-          case 'wishlist_remove':
-            await removeFromWishlist(op.data.product_id);
-            break;
-          case 'order_update':
-            await updateOrderStatus(op.data.order_id, op.data.status, op.data);
-            break;
-        }
+        await _sendOperation(op);
       } catch (e) {
-        // Re-queue failed operations
+        // Re-queue failed operations once without duplicating
         _syncQueue.push(op);
       }
     }
@@ -411,4 +481,6 @@ if (typeof module !== 'undefined' && module.exports) {
 }
 
 // Make available globally
-window.CommerceClient = CommerceClient;
+if (typeof window !== 'undefined') {
+  window.CommerceClient = CommerceClient;
+}

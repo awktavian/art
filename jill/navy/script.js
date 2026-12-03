@@ -29,6 +29,31 @@
 // which local file was actually missing. All seven navy products currently
 // resolve against jill/navy/images/, so this path is unreached today — it
 // exists so that a future missing asset is NAMED rather than papered over.
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function safeProductUrl(raw) {
+    if (typeof raw !== 'string' || !raw.trim()) return null;
+    try {
+        const base = typeof window !== 'undefined' && window.location?.origin
+            ? window.location.origin
+            : 'https://awktavian.github.io';
+        const parsed = new URL(raw, base);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            return parsed.href;
+        }
+    } catch {
+        return null;
+    }
+    return null;
+}
+
 function showMissingImage(img) {
     img.onerror = null;
     const missing = img.getAttribute('src');
@@ -187,9 +212,9 @@ window.showMissingImage = showMissingImage;
         if (!gallery?.philosophy || !grid) return;
         grid.innerHTML = gallery.philosophy.map((p, i) => `
             <div class="philosophy-card" style="animation-delay: ${FIBONACCI_DELAYS[i] || i * 144}ms">
-                <div class="philosophy-icon">${p.icon}</div>
-                <h3 class="philosophy-title">${p.title}</h3>
-                <p class="philosophy-text">${p.description}</p>
+                <div class="philosophy-icon">${escapeHtml(p.icon)}</div>
+                <h3 class="philosophy-title">${escapeHtml(p.title)}</h3>
+                <p class="philosophy-text">${escapeHtml(p.description)}</p>
             </div>`).join('');
     }
 
@@ -238,32 +263,51 @@ window.showMissingImage = showMissingImage;
     function renderProductCard(product) {
         const hearted = isHearted(product.id);
         const badgeClass = product.badge === 'Her Ask' ? 'her-ask' : product.badge === 'Custom Order' ? 'custom-order' : '';
+        const safeUrl = safeProductUrl(product.product_url);
+        const idAttr = escapeHtml(product.id);
+        const brandHtml = escapeHtml(product.brand);
+        const nameHtml = escapeHtml(product.name);
+        const descHtml = escapeHtml(product.description || '');
+        const priceHtml = escapeHtml(product.price_display || '');
+        const occasionHtml = escapeHtml(product.occasion || product.subcategory || '');
+        const localImage = escapeHtml(product.local_image || '');
         return `
             <article class="product-card ${product.is_centerpiece ? 'centerpiece' : ''}"
-                     data-product-id="${product.id}"
-                     data-product-url="${encodeURIComponent(product.product_url)}"
-                     tabindex="0" role="button"
-                     aria-label="${product.brand} ${product.name}, ${product.price_display}">
+                     data-product-id="${idAttr}"
+                     ${safeUrl ? `data-product-url="${escapeHtml(encodeURIComponent(safeUrl))}" tabindex="0" role="button"` : ''}
+                     aria-label="${brandHtml} ${nameHtml}, ${priceHtml}">
                 <div class="product-image-wrap">
-                    <img class="product-image" src="images/${product.local_image}" alt="${product.brand} ${product.name}"
+                    <img class="product-image" src="images/${localImage}" alt="${brandHtml} ${nameHtml}"
                          loading="lazy" onerror="showMissingImage(this)">
-                    ${product.badge ? `<span class="product-badge ${badgeClass}">${product.badge}</span>` : ''}
-                    <button class="heart-button ${hearted ? 'active' : ''}" data-product-id="${product.id}"
+                    ${product.badge ? `<span class="product-badge ${badgeClass}">${escapeHtml(product.badge)}</span>` : ''}
+                    <button class="heart-button ${hearted ? 'active' : ''}" type="button" data-product-id="${idAttr}"
                             aria-label="${hearted ? 'Remove from favorites' : 'Add to favorites'}">
                         <svg viewBox="0 0 24 24"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
                     </button>
                 </div>
                 <div class="product-info">
-                    <p class="product-brand">${product.brand}</p>
-                    <h3 class="product-name">${product.name}</h3>
-                    <p class="product-description">${product.description}</p>
+                    <p class="product-brand">${brandHtml}</p>
+                    <h3 class="product-name">${nameHtml}</h3>
+                    <p class="product-description">${descHtml}</p>
                     <div class="product-meta">
-                        <span class="product-price">${product.price_display}</span>
-                        <span class="product-occasion">${product.occasion || product.subcategory}</span>
+                        <span class="product-price">${priceHtml}</span>
+                        <span class="product-occasion">${occasionHtml}</span>
                     </div>
-                    <a href="${product.product_url}" target="_blank" rel="noopener" class="product-link" aria-label="View ${product.brand} ${product.name} (opens in new window)">View piece <span aria-hidden="true">↗</span></a>
+                    ${safeUrl ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" class="product-link" aria-label="View ${brandHtml} ${nameHtml} (opens in new window)">View piece <span aria-hidden="true">↗</span></a>` : ''}
                 </div>
             </article>`;
+    }
+
+    function openSafeCardUrl(card) {
+        const rawEncoded = card?.dataset?.productUrl;
+        if (!rawEncoded) return;
+        try {
+            const decoded = decodeURIComponent(rawEncoded);
+            const safeUrl = safeProductUrl(decoded);
+            if (safeUrl) window.open(safeUrl, '_blank', 'noopener');
+        } catch {
+            // Ignore malformed URI component
+        }
     }
 
     function setupProductCardEvents(container) {
@@ -277,18 +321,15 @@ window.showMissingImage = showMissingImage;
             }
             if (event.target.closest('.product-link')) return;
             const card = event.target.closest('.product-card');
-            if (card) {
-                const url = card.dataset.productUrl;
-                if (url) window.open(decodeURIComponent(url), '_blank', 'noopener');
-            }
+            if (card) openSafeCardUrl(card);
         });
         container.addEventListener('keydown', (event) => {
             if (event.key !== 'Enter' && event.key !== ' ') return;
             const card = event.target.closest('.product-card');
             if (card && !event.target.closest('.heart-button') && !event.target.closest('.product-link')) {
+                if (!card.dataset?.productUrl) return;
                 event.preventDefault();
-                const url = card.dataset.productUrl;
-                if (url) window.open(decodeURIComponent(url), '_blank', 'noopener');
+                openSafeCardUrl(card);
             }
         });
     }
@@ -297,13 +338,13 @@ window.showMissingImage = showMissingImage;
         const grid = document.getElementById('outfits-grid');
         if (!gallery?.outfits || !grid) return;
         grid.innerHTML = gallery.outfits.map(outfit => {
-            const products = outfit.products.map(id => gallery.products.find(p => p.id === id)).filter(Boolean);
+            const products = (outfit.products || []).map(id => gallery.products.find(p => p.id === id)).filter(Boolean);
             return `
                 <div class="outfit-card">
-                    <h3 class="outfit-name">${outfit.name}</h3>
-                    <p class="outfit-description">${outfit.description}</p>
+                    <h3 class="outfit-name">${escapeHtml(outfit.name)}</h3>
+                    <p class="outfit-description">${escapeHtml(outfit.description)}</p>
                     <div class="outfit-products">
-                        ${products.map(p => `<img class="outfit-product-thumb" src="images/${p.local_image}" alt="${p.name}" title="${p.brand} ${p.name}" onerror="showMissingImage(this)">`).join('')}
+                        ${products.map(p => `<img class="outfit-product-thumb" src="images/${escapeHtml(p.local_image || '')}" alt="${escapeHtml(p.name)}" title="${escapeHtml(p.brand)} ${escapeHtml(p.name)}" onerror="showMissingImage(this)">`).join('')}
                     </div>
                 </div>`;
         }).join('');
@@ -318,11 +359,11 @@ window.showMissingImage = showMissingImage;
         function orderRow(order) {
             return `<div class="order-card">
                 <div class="order-card__body">
-                    <div class="order-card__brand">${order.brand}</div>
-                    <div class="order-card__name">${order.item}</div>
+                    <div class="order-card__brand">${escapeHtml(order.brand)}</div>
+                    <div class="order-card__name">${escapeHtml(order.item)}</div>
                     <div class="order-card__meta">
-                        <span class="order-card__size">Size ${order.size}</span>
-                        <span class="order-card__price">${order.total}</span>
+                        <span class="order-card__size">Size ${escapeHtml(order.size)}</span>
+                        <span class="order-card__price">${escapeHtml(order.total)}</span>
                     </div>
                 </div>
                 <div class="order-card__status order-card__status--transit">📦</div>
@@ -330,15 +371,15 @@ window.showMissingImage = showMissingImage;
         }
 
         function customRow(order) {
-            const statusLabel = order.status.replace(/_/g, ' ');
-            const details = order.details ? Object.entries(order.details).map(([k, v]) => `${v}`).join(' · ') : '';
+            const statusLabel = escapeHtml(String(order.status || '').replace(/_/g, ' '));
+            const details = order.details ? Object.entries(order.details).map(([, v]) => escapeHtml(v)).join(' · ') : '';
             return `<div class="order-card order-card--custom">
                 <div class="order-card__body">
-                    <div class="order-card__brand">${order.brand} <span class="order-card__status order-card__status--pending">${statusLabel}</span></div>
-                    <div class="order-card__name">${order.item}</div>
+                    <div class="order-card__brand">${escapeHtml(order.brand)} <span class="order-card__status order-card__status--pending">${statusLabel}</span></div>
+                    <div class="order-card__name">${escapeHtml(order.item)}</div>
                     <div class="order-card__meta">
-                        <span class="order-card__size">${order.size}</span>
-                        <span class="order-card__price">${order.total}</span>
+                        <span class="order-card__size">${escapeHtml(order.size)}</span>
+                        <span class="order-card__price">${escapeHtml(order.total)}</span>
                     </div>
                     ${details ? `<div class="order-card__specs">${details}</div>` : ''}
                 </div>
@@ -372,11 +413,11 @@ window.showMissingImage = showMissingImage;
         }
         content.innerHTML = heartedProducts.map(p => `
             <div class="drawer-item">
-                <img class="drawer-item-image" src="images/${p.local_image}" alt="${p.name}" onerror="showMissingImage(this)">
+                <img class="drawer-item-image" src="images/${escapeHtml(p.local_image || '')}" alt="${escapeHtml(p.name)}" onerror="showMissingImage(this)">
                 <div class="drawer-item-info">
-                    <p class="drawer-item-brand">${p.brand}</p>
-                    <p class="drawer-item-name">${p.name}</p>
-                    <p class="drawer-item-price">${p.price_display}</p>
+                    <p class="drawer-item-brand">${escapeHtml(p.brand)}</p>
+                    <p class="drawer-item-name">${escapeHtml(p.name)}</p>
+                    <p class="drawer-item-price">${escapeHtml(p.price_display || '')}</p>
                 </div>
             </div>`).join('');
     }

@@ -69,13 +69,68 @@
         accessories: { eyebrow: 'The Details That Signal', subtitle: 'A gentleman is identified by his accessories', alt: true }
     };
 
+    function escapeHtml(value) {
+        return String(value ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function safeProductUrl(raw) {
+        if (typeof raw !== 'string' || !raw.trim()) return null;
+        try {
+            const base = typeof window !== 'undefined' && window.location?.origin
+                ? window.location.origin
+                : 'https://awktavian.github.io';
+            const parsed = new URL(raw, base);
+            if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+                return parsed.href;
+            }
+        } catch {
+            return null;
+        }
+        return null;
+    }
+
+    function readHearted() {
+        try {
+            const parsed = JSON.parse(localStorage.getItem('gs-hearted') || '[]');
+            return Array.isArray(parsed) ? parsed : [];
+        } catch {
+            return [];
+        }
+    }
+
+    function handleProductImageError(img) {
+        if (!img) return;
+        const svgFallback = img.dataset?.svgFallback;
+        const currentSrc = img.getAttribute('src') || '';
+        if (svgFallback && !currentSrc.endsWith('.svg')) {
+            img.setAttribute('src', svgFallback);
+            return;
+        }
+        img.onerror = null;
+        img.style.display = 'none';
+        if (img.parentElement) {
+            const placeholder = document.createElement('div');
+            placeholder.className = 'image-placeholder';
+            placeholder.textContent = img.dataset?.brand || '';
+            img.parentElement.appendChild(placeholder);
+        }
+    }
+    if (typeof window !== 'undefined') {
+        window.handleWardrobeImageError = handleProductImageError;
+    }
+
     // ═══════════════════════════════════════════════════════════════
     // STATE
     // ═══════════════════════════════════════════════════════════════
 
     let galleryData = null;
     let productMap = {};
-    let hearted = JSON.parse(localStorage.getItem('gs-hearted') || '[]');
+    let hearted = readHearted();
     let currentPhase = 'all';
     let currentOutfit = 'morning-study';
 
@@ -86,10 +141,11 @@
     async function init() {
         try {
             const res = await fetch('data/gallery.json');
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
             galleryData = await res.json();
 
             // Build product lookup map
-            galleryData.products.forEach(p => { productMap[p.id] = p; });
+            (galleryData.products || []).forEach(p => { productMap[p.id] = p; });
 
             renderNav();
             renderHeroStats();
@@ -114,10 +170,13 @@
 
     function renderNav() {
         const navLinks = document.getElementById('nav-links');
+        if (!navLinks) return;
         const cats = galleryData.categories || Object.keys(categoryMeta);
-        navLinks.innerHTML = cats.map(cat =>
-            `<a href="#${cat}">${cat.charAt(0).toUpperCase() + cat.slice(1)}</a>`
-        ).join('');
+        navLinks.innerHTML = cats.map(cat => {
+            const safeCat = escapeHtml(cat);
+            const label = escapeHtml(cat.charAt(0).toUpperCase() + cat.slice(1));
+            return `<a href="#${safeCat}">${label}</a>`;
+        }).join('');
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -126,6 +185,7 @@
 
     function renderHeroStats() {
         const stats = document.getElementById('hero-stats');
+        if (!stats) return;
         const products = galleryData.products;
         const countries = new Set(products.map(p => p.origin).filter(Boolean));
         const brands = new Set(products.map(p => p.brand));
@@ -156,6 +216,7 @@
 
     function renderCollections() {
         const container = document.getElementById('collections-container');
+        if (!container) return;
         const cats = galleryData.categories || Object.keys(categoryMeta);
 
         container.innerHTML = cats.map(cat => {
@@ -166,11 +227,11 @@
             const altClass = meta.alt ? ' collection-alt' : '';
 
             return `
-                <section id="${cat}" class="collection${altClass}">
+                <section id="${escapeHtml(cat)}" class="collection${altClass}">
                     <header class="collection-header">
-                        <span class="collection-eyebrow">${meta.eyebrow}</span>
-                        <h2 class="collection-title">${cat.charAt(0).toUpperCase() + cat.slice(1)}</h2>
-                        <p class="collection-subtitle">${meta.subtitle}</p>
+                        <span class="collection-eyebrow">${escapeHtml(meta.eyebrow)}</span>
+                        <h2 class="collection-title">${escapeHtml(cat.charAt(0).toUpperCase() + cat.slice(1))}</h2>
+                        <p class="collection-subtitle">${escapeHtml(meta.subtitle)}</p>
                     </header>
                     <div class="product-grid">
                         ${products.map(p => renderProductCard(p)).join('')}
@@ -183,35 +244,45 @@
     function renderProductCard(p) {
         const isHearted = hearted.includes(p.id);
         // Try jpg first, fall back to svg placeholder
-        const imgBase = p.local_image ? p.local_image.replace('.jpg', '') : '';
+        const imgBase = p.local_image ? p.local_image.replace(/\.[^.]+$/, '') : '';
         const imgSrc = imgBase ? `images/${imgBase}.jpg` : (p.image_url || '');
+        const svgFallback = imgBase ? `images/${imgBase}.svg` : '';
         const badgeClass = getBadgeClass(p);
-        const phaseClass = p.phase ? `product-phase--${p.phase}` : '';
+        const phaseVal = p.phase ? escapeHtml(p.phase) : '';
+        const phaseClass = phaseVal ? `product-phase--${phaseVal}` : '';
+        const safeUrl = safeProductUrl(p.product_url);
+        const idAttr = escapeHtml(p.id);
+        const brandHtml = escapeHtml(p.brand);
+        const nameHtml = escapeHtml(p.name);
+        const priceHtml = escapeHtml(p.price_display || ('$' + (p.price ?? 0)));
+        const detailsText = [p.maker || '', p.material || ''].filter(Boolean).join(' · ');
 
         return `
             <article class="product-card${p.is_centerpiece ? ' product-card--featured' : ''}"
-                     data-href="${p.product_url || '#'}"
-                     data-id="${p.id}"
-                     data-phase="${p.phase || 'all'}">
+                     ${safeUrl ? `data-href="${escapeHtml(safeUrl)}"` : ''}
+                     data-id="${idAttr}"
+                     data-phase="${phaseVal || 'all'}">
 
                 <div class="product-image-container">
-                    <button class="product-heart${isHearted ? ' hearted' : ''}" data-id="${p.id}" aria-label="Heart ${p.name}">
+                    <button class="product-heart${isHearted ? ' hearted' : ''}" type="button" data-id="${idAttr}" aria-label="Heart ${nameHtml}">
                         <svg viewBox="0 0 24 24"><path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"/></svg>
                     </button>
-                    ${p.phase ? `<span class="product-phase ${phaseClass}">Phase ${p.phase}</span>` : ''}
-                    <img src="${imgSrc}" alt="${p.brand} ${p.name}" class="product-image" loading="lazy"
-                         onerror="this.onerror=null; var svg='images/${imgBase}.svg'; if(this.src.indexOf('.svg')===-1){this.src=svg}else{this.style.display='none';this.parentElement.insertAdjacentHTML('beforeend','<div class=\\'image-placeholder\\'>${p.brand}</div>')}">
-                    ${p.badge ? `<span class="product-badge ${badgeClass}">${p.badge}</span>` : ''}
+                    ${phaseVal ? `<span class="product-phase ${phaseClass}">Phase ${phaseVal}</span>` : ''}
+                    <img src="${escapeHtml(imgSrc)}" alt="${brandHtml} ${nameHtml}" class="product-image" loading="lazy"
+                         ${svgFallback ? `data-svg-fallback="${escapeHtml(svgFallback)}"` : ''}
+                         data-brand="${brandHtml}"
+                         onerror="window.handleWardrobeImageError && window.handleWardrobeImageError(this)">
+                    ${p.badge ? `<span class="product-badge ${badgeClass}">${escapeHtml(p.badge)}</span>` : ''}
                 </div>
 
                 <div class="product-info">
-                    <span class="product-brand">${p.brand}</span>
-                    <h3 class="product-name">${p.name}</h3>
-                    ${p.description ? `<p class="product-description">${p.description}</p>` : ''}
-                    <p class="product-details">${p.maker || ''} ${p.material ? '· ' + p.material : ''}</p>
+                    <span class="product-brand">${brandHtml}</span>
+                    <h3 class="product-name">${nameHtml}</h3>
+                    ${p.description ? `<p class="product-description">${escapeHtml(p.description)}</p>` : ''}
+                    <p class="product-details">${escapeHtml(detailsText)}</p>
                     <div class="product-meta">
-                        <span class="product-price">${p.price_display || ('$' + p.price)}</span>
-                        <a href="${p.product_url || '#'}" target="_blank" rel="noopener" class="product-cta">View piece</a>
+                        <span class="product-price">${priceHtml}</span>
+                        ${safeUrl ? `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener" class="product-cta">View piece</a>` : ''}
                     </div>
                 </div>
             </article>
@@ -351,11 +422,11 @@
 
             el.innerHTML = `
                 <div class="outfit-item-image-wrap">
-                    ${imgSrc ? `<img src="${imgSrc}" alt="${product.name || item.id}" class="outfit-item-image" loading="lazy">` : ''}
+                    ${imgSrc ? `<img src="${escapeHtml(imgSrc)}" alt="${escapeHtml(product.name || item.id)}" class="outfit-item-image" loading="lazy">` : ''}
                     <span class="outfit-item-category">${categoryIcons[item.category] || '👔'}</span>
                 </div>
                 <div class="outfit-item-details">
-                    <div class="outfit-item-name">${product.name || item.id}</div>
+                    <div class="outfit-item-name">${escapeHtml(product.name || item.id)}</div>
                     <div class="outfit-item-price">$${price.toLocaleString()}</div>
                 </div>
             `;
@@ -377,7 +448,8 @@
     }
 
     function animateNumber(el, target) {
-        const current = parseInt(el.textContent.replace(/[^0-9]/g, '')) || 0;
+        if (!el) return;
+        const current = parseInt(el.textContent.replace(/[^0-9]/g, ''), 10) || 0;
         const diff = target - current;
         const steps = 20;
         const increment = diff / steps;
@@ -431,6 +503,7 @@
 
     function renderBudget() {
         const grid = document.getElementById('budget-grid');
+        if (!grid) return;
         const phases = [
             { num: 1, label: 'Foundation', time: 'Month 1' },
             { num: 2, label: 'Expansion', time: 'Months 2-3' },
@@ -461,7 +534,8 @@
         document.addEventListener('click', (e) => {
             if (e.target.closest('.product-heart') || e.target.closest('.product-cta')) return;
             const card = e.target.closest('.product-card[data-href]');
-            if (card) window.open(card.dataset.href, '_blank', 'noopener');
+            const safeUrl = card ? safeProductUrl(card.dataset.href) : null;
+            if (safeUrl) window.open(safeUrl, '_blank', 'noopener');
         });
     }
 
@@ -474,7 +548,7 @@
             const link = e.target.closest('.nav-links a');
             if (!link) return;
             const href = link.getAttribute('href');
-            if (href && href.startsWith('#')) {
+            if (href && href.length > 1 && href.startsWith('#')) {
                 e.preventDefault();
                 const target = document.querySelector(href);
                 if (target) {

@@ -592,6 +592,7 @@ function initSmoothScroll() {
     document.querySelectorAll('a[href^="#"]').forEach(link => {
         link.addEventListener('click', (e) => {
             const targetId = link.getAttribute('href');
+            if (!targetId || targetId === '#' || !targetId.startsWith('#')) return;
             const target = document.querySelector(targetId);
             
             if (target) {
