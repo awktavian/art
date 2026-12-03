@@ -8,8 +8,26 @@
 const HEARTS_KEY = 'jill_spring_hearts';
 const HEART_SVG = '<svg viewBox="0 0 24 24"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>';
 
-// Product data built from DOM
-const PRODUCTS = {};
+// Product data built from DOM (null-prototype to avoid prototype key collisions)
+const PRODUCTS = Object.create(null);
+
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function sanitizeImageUrl(url) {
+    if (typeof url !== 'string') return '';
+    const trimmed = url.trim();
+    if (!trimmed || /[\u0000-\u001f]/.test(trimmed)) return '';
+    if (/^(?:https?:)?\/\//i.test(trimmed)) return trimmed;
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return '';
+    return trimmed;
+}
 
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -20,18 +38,20 @@ document.addEventListener('DOMContentLoaded', () => {
 
     document.querySelectorAll('.product-card').forEach(card => {
         const id = card.querySelector('[data-id]')?.dataset.id
-            || card.dataset.category + '-'
+            || (card.dataset.category || 'item') + '-'
             + (card.querySelector('.product-card__title')?.textContent || '')
                 .toLowerCase().replace(/\s+/g, '-').slice(0, 30);
 
         const name = card.querySelector('.product-card__title')?.textContent || '';
-        const price = parseInt(
+        const parsedPrice = parseInt(
             (card.querySelector('.product-card__price')?.textContent || '0')
                 .replace(/[^0-9]/g, ''),
+            10,
         );
+        const price = Number.isFinite(parsedPrice) ? parsedPrice : 0;
         const maker = card.querySelector('.product-card__maker')?.textContent || '';
         const img = card.querySelector('.product-card__image img');
-        const imageSrc = img?.getAttribute('src') || '';
+        const imageSrc = sanitizeImageUrl(img?.getAttribute('src') || '');
 
         card.dataset.productId = id;
         PRODUCTS[id] = { name, price, maker, image: imageSrc };
@@ -41,7 +61,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const cp = document.querySelector('.centerpiece');
     if (cp) {
         const name = cp.querySelector('.centerpiece__title')?.textContent || '';
-        const img = cp.querySelector('.centerpiece__image img')?.getAttribute('src') || '';
+        const img = sanitizeImageUrl(cp.querySelector('.centerpiece__image img')?.getAttribute('src') || '');
         PRODUCTS['centerpiece'] = { name, price: 650, maker: 'Lotuff Leather', image: img };
     }
 
@@ -71,7 +91,7 @@ function initScrollProgress() {
         requestAnimationFrame(() => {
             const scrollTop = window.scrollY;
             const docHeight = document.documentElement.scrollHeight - window.innerHeight;
-            const progress = docHeight > 0 ? scrollTop / docHeight : 0;
+            const progress = docHeight > 0 ? Math.max(0, Math.min(1, scrollTop / docHeight)) : 0;
             bar.style.transform = `scaleX(${progress})`;
             ticking = false;
         });
@@ -84,6 +104,13 @@ function initScrollProgress() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 function initRevealObserver() {
+    if (typeof IntersectionObserver !== 'function') {
+        document.querySelectorAll(
+            '.hero-eyebrow, .hero-title, .hero-subtitle, .stat, .philosophy h2, .philosophy-item, .centerpiece, .product-card',
+        ).forEach(el => el.classList.add('revealed'));
+        return;
+    }
+
     const observer = new IntersectionObserver(
         (entries) => {
             entries.forEach(entry => {
@@ -136,11 +163,12 @@ function initParallax() {
         if (ticking) return;
         ticking = true;
         requestAnimationFrame(() => {
+            const vh = window.innerHeight;
             const y = window.scrollY;
-            if (y < window.innerHeight * 1.2) {
-                const ratio = y / window.innerHeight;
+            if (vh > 0 && y < vh * 1.2) {
+                const ratio = Math.max(0, y / vh);
                 hero.style.transform = `translateY(${y * 0.1}px)`;
-                hero.style.opacity = Math.max(0, 1 - ratio * 0.8);
+                hero.style.opacity = Math.max(0, Math.min(1, 1 - ratio * 0.8));
             }
             ticking = false;
         });
@@ -159,6 +187,7 @@ function initCardTilt() {
     document.querySelectorAll('.product-card').forEach(card => {
         card.addEventListener('mousemove', e => {
             const rect = card.getBoundingClientRect();
+            if (!(rect.width > 0 && rect.height > 0)) return;
             const x = (e.clientX - rect.left) / rect.width - 0.5;
             const y = (e.clientY - rect.top) / rect.height - 0.5;
             card.style.transform =
@@ -179,12 +208,20 @@ function initCardTilt() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 function getHearts() {
-    try { return JSON.parse(localStorage.getItem(HEARTS_KEY)) || []; }
-    catch { return []; }
+    try {
+        const parsed = JSON.parse(localStorage.getItem(HEARTS_KEY));
+        return Array.isArray(parsed) ? parsed.filter(id => typeof id === 'string') : [];
+    } catch {
+        return [];
+    }
 }
 
 function saveHearts(hearts) {
-    localStorage.setItem(HEARTS_KEY, JSON.stringify(hearts));
+    try {
+        localStorage.setItem(HEARTS_KEY, JSON.stringify(hearts));
+    } catch {
+        // Storage unavailable or quota exceeded
+    }
 }
 
 function isHearted(id) { return getHearts().includes(id); }
@@ -335,29 +372,44 @@ function updatePanel() {
     let total = 0;
     let html = '';
     hearts.forEach((id, i) => {
+        if (!Object.prototype.hasOwnProperty.call(PRODUCTS, id)) return;
         const p = PRODUCTS[id];
         if (!p) return;
-        total += p.price;
+        const price = Number.isFinite(p.price) ? p.price : 0;
+        const safeId = escapeHtml(id);
+        const safeName = escapeHtml(p.name);
+        const safeImage = escapeHtml(sanitizeImageUrl(p.image));
+        total += price;
         html += `
-            <div class="hearted-item" data-product-id="${id}" style="animation-delay: ${i * 40}ms">
-                <img src="${p.image}" alt="${p.name}" class="hearted-item-image"
-                     onerror="this.style.background='var(--paper-shadow)';this.src=''">
+            <div class="hearted-item" data-product-id="${safeId}" style="animation-delay: ${i * 40}ms">
+                <img src="${safeImage}" alt="${safeName}" class="hearted-item-image">
                 <div class="hearted-item-info">
-                    <div class="hearted-item-name">${p.name}</div>
-                    <div class="hearted-item-price">$${p.price.toLocaleString()}</div>
+                    <div class="hearted-item-name">${safeName}</div>
+                    <div class="hearted-item-price">$${price.toLocaleString()}</div>
                 </div>
-                <button class="hearted-item-remove" aria-label="Remove ${p.name}">×</button>
+                <button class="hearted-item-remove" aria-label="Remove ${safeName}">×</button>
             </div>
         `;
     });
 
     content.innerHTML = html;
 
-    // Wire up remove buttons with slide-out animation
+    // Fallback styling for broken images without inline onerror handlers
+    content.querySelectorAll('.hearted-item-image').forEach(img => {
+        img.addEventListener('error', () => {
+            img.style.background = 'var(--paper-shadow)';
+            img.removeAttribute('src');
+        }, { once: true });
+    });
+
+    // Wire up remove buttons with slide-out animation (guarded against double-click re-add)
     content.querySelectorAll('.hearted-item-remove').forEach(btn => {
         btn.addEventListener('click', e => {
             e.stopPropagation();
             const item = btn.closest('.hearted-item');
+            if (!item || item.dataset.removing === '1') return;
+            item.dataset.removing = '1';
+            btn.disabled = true;
             item.style.transform = 'translateX(100%)';
             item.style.opacity = '0';
             item.style.transition = 'all 0.3s cubic-bezier(0.22, 1, 0.36, 1)';
@@ -373,20 +425,32 @@ function updatePanel() {
 }
 
 function animateNumber(el, target) {
-    const start = parseInt(el.textContent.replace(/[^0-9]/g, '')) || 0;
-    if (start === target) { el.textContent = '$' + target.toLocaleString(); return; }
+    const safeTarget = Number.isFinite(target) ? target : 0;
+    if (el._animRafId) {
+        cancelAnimationFrame(el._animRafId);
+        el._animRafId = null;
+    }
+    const start = parseInt((el.textContent || '').replace(/[^0-9]/g, ''), 10) || 0;
+    if (start === safeTarget || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+        el.textContent = '$' + safeTarget.toLocaleString();
+        return;
+    }
 
     const startTime = performance.now();
     const duration = 350;
 
     function tick(now) {
-        const t = Math.min((now - startTime) / duration, 1);
+        const t = Math.max(0, Math.min((now - startTime) / duration, 1));
         // Ease-out cubic
         const eased = 1 - Math.pow(1 - t, 3);
-        el.textContent = '$' + Math.round(start + (target - start) * eased).toLocaleString();
-        if (t < 1) requestAnimationFrame(tick);
+        el.textContent = '$' + Math.round(start + (safeTarget - start) * eased).toLocaleString();
+        if (t < 1) {
+            el._animRafId = requestAnimationFrame(tick);
+        } else {
+            el._animRafId = null;
+        }
     }
-    requestAnimationFrame(tick);
+    el._animRafId = requestAnimationFrame(tick);
 }
 
 

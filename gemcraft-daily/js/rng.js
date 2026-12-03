@@ -18,11 +18,11 @@ export function dailySeed() {
   return Math.abs(h);
 }
 
-export function puzzleNumber() {
-  const epoch = new Date(2025, 0, 1);
-  const now = new Date();
-  now.setHours(0, 0, 0, 0);
-  return Math.floor((now - epoch) / 86400000);
+export function puzzleNumber(date = new Date()) {
+  const d = date instanceof Date && Number.isFinite(date.getTime()) ? date : new Date();
+  const epochUtc = Date.UTC(2025, 0, 1);
+  const dayUtc = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
+  return Math.floor((dayUtc - epochUtc) / 86400000);
 }
 
 export function dateString() {
@@ -32,10 +32,13 @@ export function dateString() {
 export class Rng {
   constructor(seed) { this._next = mulberry32(seed); }
   random()          { return this._next(); }
-  int(min, max)     { return min + Math.floor(this._next() * (max - min)); }
+  int(min, max)     {
+    if (!Number.isFinite(min) || !Number.isFinite(max) || max <= min) return Number.isFinite(min) ? Math.floor(min) : 0;
+    return min + Math.floor(this._next() * (max - min));
+  }
   float(min, max)   { return min + this._next() * (max - min); }
   chance(p)         { return this._next() < p; }
-  pick(arr)         { return arr[Math.floor(this._next() * arr.length)]; }
+  pick(arr)         { return Array.isArray(arr) && arr.length > 0 ? arr[Math.floor(this._next() * arr.length)] : undefined; }
   shuffle(arr) {
     const a = [...arr];
     for (let i = a.length - 1; i > 0; i--) {
@@ -45,12 +48,27 @@ export class Rng {
     return a;
   }
   weightedPick(arr, weights) {
-    const total = weights.reduce((s, w) => s + w, 0);
+    if (!Array.isArray(arr) || arr.length === 0) return undefined;
+    const len = Math.min(arr.length, Array.isArray(weights) ? weights.length : 0);
+    if (len === 0) return this.pick(arr);
+    let total = 0;
+    const safeWeights = new Array(len);
+    for (let i = 0; i < len; i++) {
+      const w = Number(weights[i]);
+      const sw = Number.isFinite(w) && w > 0 ? w : 0;
+      safeWeights[i] = sw;
+      total += sw;
+    }
+    if (!(total > 0)) return this.pick(arr);
     let r = this._next() * total;
-    for (let i = 0; i < arr.length; i++) {
-      r -= weights[i];
+    for (let i = 0; i < len; i++) {
+      if (safeWeights[i] <= 0) continue;
+      r -= safeWeights[i];
       if (r <= 0) return arr[i];
     }
-    return arr[arr.length - 1];
+    for (let i = len - 1; i >= 0; i--) {
+      if (safeWeights[i] > 0) return arr[i];
+    }
+    return arr[len - 1];
   }
 }

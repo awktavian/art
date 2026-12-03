@@ -175,31 +175,47 @@
     }
     
     function formatNumber(num, decimals) {
-        if (num === null || num === undefined || isNaN(num)) return 'N/A';
-        return Number(num).toFixed(decimals);
+        if (num === null || num === undefined) return 'N/A';
+        const n = Number(num);
+        if (!Number.isFinite(n)) return 'N/A';
+        return n.toFixed(decimals);
     }
-    
+
+    function escapeCsvCell(value) {
+        const str = String(value ?? '');
+        if (/[",\r\n]/.test(str)) {
+            return `"${str.replace(/"/g, '""')}"`;
+        }
+        return str;
+    }
+
     function populateRawDataTable() {
         const tbody = document.getElementById('raw-data-tbody');
         if (!tbody || !state.experimentData) return;
-        
-        tbody.innerHTML = '';
-        
+
+        tbody.textContent = '';
+
         const allResults = [
-            ...(state.experimentData.s7_results || []),
-            ...(state.experimentData.s15_results || [])
+            ...(Array.isArray(state.experimentData.s7_results) ? state.experimentData.s7_results : []),
+            ...(Array.isArray(state.experimentData.s15_results) ? state.experimentData.s15_results : [])
         ];
-        
+
         allResults.forEach(result => {
+            if (!result || typeof result !== 'object') return;
             const tr = document.createElement('tr');
-            tr.innerHTML = `
-                <td>${result.condition}</td>
-                <td>${result.seed}</td>
-                <td>${formatNumber(result.final_recon_loss, 6)}</td>
-                <td>${formatNumber(result.final_kl_loss, 6)}</td>
-                <td>${formatNumber(result.final_total_loss, 6)}</td>
-                <td>${formatNumber(result.training_time_seconds, 1)}</td>
-            `;
+            const cells = [
+                result.condition ?? '',
+                result.seed ?? '',
+                formatNumber(result.final_recon_loss, 6),
+                formatNumber(result.final_kl_loss, 6),
+                formatNumber(result.final_total_loss, 6),
+                formatNumber(result.training_time_seconds, 1)
+            ];
+            cells.forEach(val => {
+                const td = document.createElement('td');
+                td.textContent = String(val);
+                tr.appendChild(td);
+            });
             tbody.appendChild(tr);
         });
     }
@@ -912,7 +928,14 @@
     
     function initMetricBars() {
         const bars = document.querySelectorAll('.metric-bar-fill');
-        
+        if (typeof IntersectionObserver !== 'function') {
+            bars.forEach(bar => {
+                const target = bar.dataset.target;
+                if (target) bar.style.width = `${target}%`;
+            });
+            return;
+        }
+
         const observer = new IntersectionObserver((entries) => {
             entries.forEach(entry => {
                 if (entry.isIntersecting) {
@@ -959,13 +982,22 @@
             }
 
             const allResults = [
-                ...(state.experimentData.s7_results || []),
-                ...(state.experimentData.s15_results || [])
+                ...(Array.isArray(state.experimentData.s7_results) ? state.experimentData.s7_results : []),
+                ...(Array.isArray(state.experimentData.s15_results) ? state.experimentData.s15_results : [])
             ];
             allResults.forEach(r => {
-                csvContent += `${r.condition},${r.seed},${r.final_recon_loss.toFixed(6)},${r.final_kl_loss.toFixed(6)},${r.final_total_loss.toFixed(6)},${r.training_time_seconds.toFixed(1)}\n`;
+                if (!r || typeof r !== 'object') return;
+                const row = [
+                    escapeCsvCell(r.condition ?? ''),
+                    escapeCsvCell(r.seed ?? ''),
+                    formatNumber(r.final_recon_loss, 6),
+                    formatNumber(r.final_kl_loss, 6),
+                    formatNumber(r.final_total_loss, 6),
+                    formatNumber(r.training_time_seconds, 1)
+                ];
+                csvContent += `${row.join(',')}\n`;
             });
-            
+
             const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
             const url = URL.createObjectURL(blob);
             const link = document.createElement('a');
@@ -973,28 +1005,34 @@
             link.download = 'octoni-on-experiment-data.csv';
             link.click();
             URL.revokeObjectURL(url);
-            
+
             downloadBtn.textContent = '✓ Downloaded!';
             setTimeout(() => {
-                downloadBtn.innerHTML = '📥 Download Raw Data (CSV)';
+                downloadBtn.textContent = '📥 Download Raw Data (CSV)';
             }, 2000);
         });
     }
-    
+
     // =========================================================================
     // KEYBOARD NAVIGATION
     // =========================================================================
-    
+
     function initKeyboardNavigation() {
         document.addEventListener('keydown', (e) => {
+            if (e.ctrlKey || e.metaKey || e.altKey) return;
+            const target = e.target;
+            if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)) {
+                return;
+            }
             // j/k for chapter navigation
             if (e.key === 'j' || e.key === 'k') {
-                e.preventDefault();
                 const chapters = document.querySelectorAll('[data-chapter]');
+                if (!chapters || chapters.length === 0) return;
+                e.preventDefault();
                 const direction = e.key === 'j' ? 1 : -1;
                 const nextChapter = Math.max(0, Math.min(chapters.length - 1, state.currentChapter + direction));
-                
-                if (nextChapter !== state.currentChapter) {
+
+                if (nextChapter !== state.currentChapter && chapters[nextChapter]) {
                     chapters[nextChapter].scrollIntoView({ behavior: 'smooth' });
                 }
             }

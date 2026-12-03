@@ -13,41 +13,52 @@
     if (!canvas) return;
 
     const ctx = canvas.getContext('2d');
+    if (!ctx) return;
     const audio = document.getElementById('audio');
-    
-    let width, height;
+
+    let width = 0, height = 0;
     let particles = [];
     let time = 0;
     let currentMovement = 0;
-    
+    let rafId = null;
+
     // Audio analysis
     let audioCtx = null;
     let analyser = null;
     let dataArray = null;
+    let timeData = null;
     let audioConnected = false;
-    
-    // Movement colors
+
+    // Movement colors (index 1 is 0 = crimson, so use explicit finite check, not `|| 45`)
     const MOVEMENT_HUES = [45, 0, 35, 280, 200];
     const MOVEMENT_NAMES = ['Overture', 'Score', 'Transform', 'Orchestra', 'Code'];
+
+    function getMovementHue(idx) {
+        const h = MOVEMENT_HUES[idx];
+        return typeof h === 'number' && Number.isFinite(h) ? h : 45;
+    }
 
     // =========================================================================
     // AUDIO SETUP
     // =========================================================================
-    
+
     function connectAudio() {
         if (audioConnected || !audio) return;
-        
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+
         try {
-            audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+            audioCtx = new AudioCtx();
             analyser = audioCtx.createAnalyser();
             analyser.fftSize = 256;
             analyser.smoothingTimeConstant = 0.8;
-            
+
             const source = audioCtx.createMediaElementSource(audio);
             source.connect(analyser);
             analyser.connect(audioCtx.destination);
-            
+
             dataArray = new Uint8Array(analyser.frequencyBinCount);
+            timeData = new Uint8Array(analyser.fftSize);
             audioConnected = true;
             console.log('🎵 Audio visualization connected');
         } catch (e) {
@@ -59,12 +70,12 @@
     document.addEventListener('click', () => {
         if (!audioConnected) connectAudio();
     }, { once: true });
-    
+
     if (audio) {
         audio.addEventListener('play', () => {
             if (!audioConnected) connectAudio();
             if (audioCtx && audioCtx.state === 'suspended') {
-                audioCtx.resume();
+                Promise.resolve(audioCtx.resume()).catch(() => {});
             }
         });
     }
@@ -72,47 +83,52 @@
     // =========================================================================
     // GET AUDIO DATA
     // =========================================================================
-    
+
     function getAudioData() {
-        if (!analyser || !dataArray) {
+        if (!analyser || !dataArray || dataArray.length === 0) {
             return { bass: 0, mid: 0, high: 0, overall: 0 };
         }
-        
+
         analyser.getByteFrequencyData(dataArray);
-        
+
         const len = dataArray.length;
-        let bass = 0, mid = 0, high = 0;
-        
-        // Bass: 0-10% of frequencies
-        for (let i = 0; i < len * 0.1; i++) {
-            bass += dataArray[i];
+        const bassEnd = Math.max(1, Math.floor(len * 0.1));
+        const midEnd = Math.max(bassEnd + 1, Math.floor(len * 0.5));
+        let bassSum = 0, midSum = 0, highSum = 0;
+
+        for (let i = 0; i < bassEnd && i < len; i++) {
+            bassSum += dataArray[i];
         }
-        bass = bass / (len * 0.1) / 255;
-        
-        // Mid: 10-50% of frequencies
-        for (let i = Math.floor(len * 0.1); i < len * 0.5; i++) {
-            mid += dataArray[i];
+        const bass = bassEnd > 0 ? bassSum / Math.min(bassEnd, len) / 255 : 0;
+
+        let midCount = 0;
+        for (let i = bassEnd; i < midEnd && i < len; i++) {
+            midSum += dataArray[i];
+            midCount++;
         }
-        mid = mid / (len * 0.4) / 255;
-        
-        // High: 50-100% of frequencies
-        for (let i = Math.floor(len * 0.5); i < len; i++) {
-            high += dataArray[i];
+        const mid = midCount > 0 ? midSum / midCount / 255 : 0;
+
+        let highCount = 0;
+        for (let i = midEnd; i < len; i++) {
+            highSum += dataArray[i];
+            highCount++;
         }
-        high = high / (len * 0.5) / 255;
-        
+        const high = highCount > 0 ? highSum / highCount / 255 : 0;
+
         const overall = (bass * 0.5 + mid * 0.3 + high * 0.2);
-        
+
         return { bass, mid, high, overall };
     }
 
     // =========================================================================
     // RESIZE
     // =========================================================================
-    
+
     function resize() {
-        width = canvas.width = window.innerWidth;
-        height = canvas.height = window.innerHeight;
+        const w = Number.isFinite(window.innerWidth) ? Math.max(0, window.innerWidth) : 0;
+        const h = Number.isFinite(window.innerHeight) ? Math.max(0, window.innerHeight) : 0;
+        width = canvas.width = w;
+        height = canvas.height = h;
         initParticles();
     }
 
@@ -170,21 +186,22 @@
 
         draw(audioData) {
             const pulse = Math.sin(time * 0.03 + this.pulseOffset) * 0.3 + 0.7;
-            const hue = MOVEMENT_HUES[currentMovement] || 45;
-            
+            const hue = getMovementHue(currentMovement);
+
             // Brightness reacts to audio
             const brightness = 50 + audioData.overall * 30;
             const alpha = this.opacity * pulse * (0.5 + audioData.overall * 0.5);
+            const r = Math.max(0.1, this.size * pulse);
 
             ctx.beginPath();
-            ctx.arc(this.x, this.y, this.size * pulse, 0, Math.PI * 2);
+            ctx.arc(this.x, this.y, r, 0, Math.PI * 2);
             ctx.fillStyle = `hsla(${hue}, 70%, ${brightness}%, ${alpha})`;
             ctx.fill();
-            
+
             // Glow effect on bass hits
             if (audioData.bass > 0.5 && this.type < 0.33) {
                 ctx.beginPath();
-                ctx.arc(this.x, this.y, this.size * pulse * 3, 0, Math.PI * 2);
+                ctx.arc(this.x, this.y, r * 3, 0, Math.PI * 2);
                 ctx.fillStyle = `hsla(${hue}, 80%, 60%, ${alpha * 0.3})`;
                 ctx.fill();
             }
@@ -194,9 +211,10 @@
     // =========================================================================
     // INIT PARTICLES
     // =========================================================================
-    
+
     function initParticles() {
         particles = [];
+        if (!(width > 0) || !(height > 0)) return;
         const count = Math.min(150, Math.floor((width * height) / 15000));
         for (let i = 0; i < count; i++) {
             particles.push(new Particle());
@@ -206,51 +224,57 @@
     // =========================================================================
     // DRAW FREQUENCY BARS (Winamp style)
     // =========================================================================
-    
+
     function drawFrequencyBars(audioData) {
-        if (!analyser || !dataArray || !audio || audio.paused) return;
-        
+        if (!analyser || !dataArray || dataArray.length === 0 || !audio || audio.paused) return;
+        if (!(width > 0) || !(height > 0)) return;
+
         analyser.getByteFrequencyData(dataArray);
-        
+
         const barCount = 64;
         const barWidth = width / barCount;
-        const hue = MOVEMENT_HUES[currentMovement] || 45;
-        
+        const hue = getMovementHue(currentMovement);
+
         ctx.save();
         ctx.globalAlpha = 0.3;
-        
+
         for (let i = 0; i < barCount; i++) {
             const dataIndex = Math.floor(i * dataArray.length / barCount);
             const value = dataArray[dataIndex] / 255;
             const barHeight = value * height * 0.3;
-            
+
             // Gradient from bottom
             const gradient = ctx.createLinearGradient(0, height, 0, height - barHeight);
             gradient.addColorStop(0, `hsla(${hue}, 80%, 50%, 0.8)`);
             gradient.addColorStop(1, `hsla(${hue + 30}, 70%, 70%, 0.2)`);
-            
+
             ctx.fillStyle = gradient;
-            ctx.fillRect(i * barWidth, height - barHeight, barWidth - 1, barHeight);
+            ctx.fillRect(i * barWidth, height - barHeight, Math.max(1, barWidth - 1), barHeight);
         }
-        
+
         ctx.restore();
     }
 
     // =========================================================================
     // DRAW CENTER WAVEFORM (Oscilloscope style)
     // =========================================================================
-    
+
     function drawWaveform(audioData) {
         if (!analyser || !audio || audio.paused) return;
-        
-        const timeData = new Uint8Array(analyser.fftSize);
+        if (!(width > 0) || !(height > 0)) return;
+
+        if (!timeData || timeData.length !== analyser.fftSize) {
+            if (!(analyser.fftSize > 0)) return;
+            timeData = new Uint8Array(analyser.fftSize);
+        }
+        if (timeData.length === 0) return;
         analyser.getByteTimeDomainData(timeData);
-        
-        const hue = MOVEMENT_HUES[currentMovement] || 45;
+
+        const hue = getMovementHue(currentMovement);
         const intensity = audioData.overall;
-        
+
         ctx.save();
-        
+
         // Glow effect layer
         ctx.shadowBlur = 20 + intensity * 30;
         ctx.shadowColor = `hsla(${hue}, 80%, 60%, 0.8)`;
@@ -258,18 +282,18 @@
         ctx.lineWidth = 3 + intensity * 4;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
-        
+
         ctx.beginPath();
-        
+
         const sliceWidth = width / timeData.length;
         let x = 0;
-        
+
         for (let i = 0; i < timeData.length; i++) {
             const v = timeData[i] / 128.0;
             // Bigger amplitude - fills more of screen
             const amplitude = height * 0.35 * (1 + intensity * 0.5);
             const y = (v - 1) * amplitude + height / 2;
-            
+
             if (i === 0) {
                 ctx.moveTo(x, y);
             } else {
@@ -277,62 +301,64 @@
             }
             x += sliceWidth;
         }
-        
+
         ctx.stroke();
-        
+
         // Second brighter line on top
         ctx.shadowBlur = 0;
         ctx.strokeStyle = `hsla(${hue}, 60%, 90%, ${0.4 + intensity * 0.3})`;
         ctx.lineWidth = 1.5;
         ctx.stroke();
-        
+
         ctx.restore();
     }
-    
+
     // =========================================================================
     // DRAW CIRCULAR VISUALIZER (Center)
     // =========================================================================
-    
+
     function drawCircularVisualizer(audioData) {
-        if (!analyser || !dataArray || !audio || audio.paused) return;
-        
+        if (!analyser || !dataArray || dataArray.length === 0 || !audio || audio.paused) return;
+        if (!(width > 0) || !(height > 0)) return;
+
         analyser.getByteFrequencyData(dataArray);
-        
-        const hue = MOVEMENT_HUES[currentMovement] || 45;
+
+        const hue = getMovementHue(currentMovement);
         const centerX = width / 2;
         const centerY = height / 2;
         const baseRadius = Math.min(width, height) * 0.15;
-        
+        if (!(baseRadius > 0)) return;
+
         ctx.save();
-        
+
         // Draw circular bars
         const barCount = 64;
         for (let i = 0; i < barCount; i++) {
             const dataIndex = Math.floor(i * dataArray.length / barCount);
             const value = dataArray[dataIndex] / 255;
-            
+
             const angle = (i / barCount) * Math.PI * 2 - Math.PI / 2;
             const barLength = value * baseRadius * 1.5;
-            
+
             const x1 = centerX + Math.cos(angle) * baseRadius;
             const y1 = centerY + Math.sin(angle) * baseRadius;
             const x2 = centerX + Math.cos(angle) * (baseRadius + barLength);
             const y2 = centerY + Math.sin(angle) * (baseRadius + barLength);
-            
+
             ctx.beginPath();
             ctx.moveTo(x1, y1);
             ctx.lineTo(x2, y2);
-            
+
             const gradient = ctx.createLinearGradient(x1, y1, x2, y2);
             gradient.addColorStop(0, `hsla(${hue}, 70%, 50%, 0.3)`);
             gradient.addColorStop(1, `hsla(${hue + 30}, 80%, 70%, ${0.5 + value * 0.5})`);
-            
+
             ctx.strokeStyle = gradient;
             ctx.lineWidth = 3;
             ctx.lineCap = 'round';
             ctx.stroke();
         }
-        
+
         // Inner circle glow
         ctx.beginPath();
         ctx.arc(centerX, centerY, baseRadius * 0.8, 0, Math.PI * 2);
@@ -341,61 +367,80 @@
         ctx.shadowBlur = 20 + audioData.bass * 30;
         ctx.shadowColor = `hsla(${hue}, 80%, 50%, 0.6)`;
         ctx.stroke();
-        
+
         ctx.restore();
     }
 
     // =========================================================================
     // ANIMATION LOOP
     // =========================================================================
-    
+
     function animate() {
-        const audioData = getAudioData();
-        
-        // Clear with fade effect
-        ctx.fillStyle = 'rgba(3, 3, 5, 0.15)';
-        ctx.fillRect(0, 0, width, height);
-
-        // Draw frequency bars (behind particles)
-        drawFrequencyBars(audioData);
-        
-        // Draw circular visualizer in center
-        drawCircularVisualizer(audioData);
-        
-        // Draw waveform (oscilloscope)
-        drawWaveform(audioData);
-
-        // Update and draw particles
-        particles.forEach(p => {
-            p.update(audioData);
-            p.draw(audioData);
-        });
-
-        // Draw connections between nearby particles on beats
-        if (audioData.bass > 0.6) {
-            drawConnections(audioData);
+        if (document.hidden) {
+            rafId = null;
+            return;
         }
+        if (width > 0 && height > 0) {
+            const audioData = getAudioData();
 
-        time++;
-        requestAnimationFrame(animate);
+            // Clear with fade effect
+            ctx.fillStyle = 'rgba(3, 3, 5, 0.15)';
+            ctx.fillRect(0, 0, width, height);
+
+            // Draw frequency bars (behind particles)
+            drawFrequencyBars(audioData);
+
+            // Draw circular visualizer in center
+            drawCircularVisualizer(audioData);
+
+            // Draw waveform (oscilloscope)
+            drawWaveform(audioData);
+
+            // Update and draw particles
+            particles.forEach(p => {
+                p.update(audioData);
+                p.draw(audioData);
+            });
+
+            // Draw connections between nearby particles on beats
+            if (audioData.bass > 0.6) {
+                drawConnections(audioData);
+            }
+
+            time++;
+        }
+        rafId = requestAnimationFrame(animate);
+    }
+
+    function startAnimation() {
+        if (rafId !== null || document.hidden) return;
+        if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+        rafId = requestAnimationFrame(animate);
+    }
+
+    function stopAnimation() {
+        if (rafId !== null) {
+            cancelAnimationFrame(rafId);
+            rafId = null;
+        }
     }
 
     // =========================================================================
     // DRAW CONNECTIONS
     // =========================================================================
-    
+
     function drawConnections(audioData) {
-        const hue = MOVEMENT_HUES[currentMovement] || 45;
+        const hue = getMovementHue(currentMovement);
         ctx.save();
         ctx.strokeStyle = `hsla(${hue}, 60%, 50%, ${audioData.bass * 0.3})`;
         ctx.lineWidth = 0.5;
-        
+
         for (let i = 0; i < particles.length; i++) {
             for (let j = i + 1; j < particles.length; j++) {
                 const dx = particles[i].x - particles[j].x;
                 const dy = particles[i].y - particles[j].y;
                 const dist = Math.sqrt(dx * dx + dy * dy);
-                
+
                 if (dist < 100) {
                     ctx.beginPath();
                     ctx.moveTo(particles[i].x, particles[i].y);
@@ -410,7 +455,7 @@
     // =========================================================================
     // TRACK CURRENT MOVEMENT
     // =========================================================================
-    
+
     function updateMovement() {
         const movements = document.querySelectorAll('.movement, .overture');
         let newMovement = 0;
@@ -426,17 +471,22 @@
     }
 
     window.addEventListener('scroll', updateMovement, { passive: true });
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+            stopAnimation();
+        } else {
+            startAnimation();
+        }
+    });
 
     // =========================================================================
     // INIT
     // =========================================================================
-    
+
     resize();
     window.addEventListener('resize', resize);
 
-    if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-        animate();
-    }
+    startAnimation();
 
     console.log('✨ Audio-reactive canvas initialized');
     console.log('   Click anywhere to enable audio visualization');

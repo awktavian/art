@@ -2,18 +2,23 @@ import { GRID_W, GRID_H, CELL, PHASE, ENEMY_TYPES, GEM_TYPES } from './config.js
 import { state } from './engine.js';
 import { gemColor, gemGlowColor, gemRange, drawGemShape } from './gems.js';
 
-let canvas, ctx, W, H, cz;
+let canvas = null, ctx = null, W = 0, H = 0, cz = 0;
 
 export function initRenderer(cvs) {
-  canvas = cvs; ctx = cvs.getContext('2d');
+  if (!cvs) return null;
+  canvas = cvs;
+  ctx = cvs.getContext('2d');
+  if (!ctx) return null;
   resize();
   return ctx;
 }
 
 export function resize() {
+  if (!canvas || !ctx) return;
   const dpr = window.devicePixelRatio || 1;
   const rect = canvas.getBoundingClientRect();
-  W = rect.width; H = rect.height;
+  W = Number.isFinite(rect.width) ? Math.max(0, rect.width) : 0;
+  H = Number.isFinite(rect.height) ? Math.max(0, rect.height) : 0;
   canvas.width = W * dpr; canvas.height = H * dpr;
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   cz = Math.min(W / GRID_W, H / GRID_H);
@@ -25,6 +30,7 @@ export function resize() {
 function toScreen(gx, gy) { return [state.offsetX + gx * cz, state.offsetY + gy * cz]; }
 
 export function render(time) {
+  if (!ctx || !(W > 0) || !(H > 0) || !(cz > 0)) return;
   ctx.clearRect(0, 0, W, H);
   ctx.save();
   ctx.translate(state.shake.x, state.shake.y);
@@ -147,6 +153,7 @@ function drawEnemies() {
     ctx.beginPath(); ctx.ellipse(sx, sy + r * 0.5, r * 0.8, r * 0.3, 0, 0, Math.PI * 2); ctx.fill();
 
     // Body
+    if (!(r > 0)) continue;
     const bodyGrad = ctx.createRadialGradient(sx, sy - r * 0.2, 0, sx, sy, r);
     bodyGrad.addColorStop(0, def.color);
     bodyGrad.addColorStop(1, 'rgba(0,0,0,0.6)');
@@ -168,13 +175,13 @@ function drawEnemies() {
     }
 
     // HP bar
-    const hpPct = e.hp / e.maxHp;
+    const hpPct = e.maxHp > 0 ? Math.max(0, Math.min(1, e.hp / e.maxHp)) : 0;
     const bw = r * 2.2, bh = 3;
     const bx = sx - bw / 2, by = sy - r - 6;
     ctx.fillStyle = 'rgba(0,0,0,0.5)';
     ctx.fillRect(bx, by, bw, bh);
     ctx.fillStyle = hpPct > 0.5 ? '#44ff88' : hpPct > 0.25 ? '#ffdd33' : '#ff4466';
-    ctx.fillRect(bx, by, bw * Math.max(0, hpPct), bh);
+    ctx.fillRect(bx, by, bw * hpPct, bh);
   }
 }
 
@@ -191,34 +198,39 @@ function drawProjectiles() {
 
 function drawParticles() {
   for (const p of state.particles) {
+    const rad = p.size * cz;
+    if (!(rad > 0) || !(p.maxLife > 0)) continue;
     const [sx, sy] = toScreen(p.x, p.y);
-    const alpha = p.life / p.maxLife;
+    const alpha = Math.max(0, Math.min(1, p.life / p.maxLife));
     ctx.globalAlpha = alpha;
     ctx.fillStyle = p.color;
-    ctx.beginPath(); ctx.arc(sx, sy, p.size * cz, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(sx, sy, rad, 0, Math.PI * 2); ctx.fill();
   }
   ctx.globalAlpha = 1;
 }
 
 function drawRipples() {
   for (const r of state.ripples) {
+    const rad = r.radius * cz;
+    if (!(rad > 0) || !(r.maxLife > 0)) continue;
     const [sx, sy] = toScreen(r.x, r.y);
-    const alpha = r.life / r.maxLife;
+    const alpha = Math.max(0, Math.min(1, r.life / r.maxLife));
     ctx.strokeStyle = r.color;
     ctx.globalAlpha = alpha * 0.5;
     ctx.lineWidth = 2;
-    ctx.beginPath(); ctx.arc(sx, sy, r.radius * cz, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.arc(sx, sy, rad, 0, Math.PI * 2); ctx.stroke();
   }
   ctx.globalAlpha = 1;
 }
 
 function drawFloats() {
   for (const f of state.floats) {
+    if (!(f.maxLife > 0)) continue;
     const [sx, sy] = toScreen(f.x, f.y);
-    const alpha = f.life / f.maxLife;
+    const alpha = Math.max(0, Math.min(1, f.life / f.maxLife));
     ctx.globalAlpha = alpha;
     ctx.fillStyle = f.color;
-    ctx.font = `bold ${Math.round(cz * 0.35)}px system-ui`;
+    ctx.font = `bold ${Math.max(1, Math.round(cz * 0.35))}px system-ui`;
     ctx.textAlign = 'center';
     ctx.fillText(f.text, sx, sy);
   }
@@ -231,11 +243,13 @@ function drawRangeRing() {
   const tw = state.towers.find(t => t.id === slot.towerId);
   let range = 2.2;
   if (tw && tw.gem) range = gemRange(tw.gem);
+  const rad = range * cz;
+  if (!(rad > 0)) return;
   const [sx, sy] = toScreen(slot.x + 0.5, slot.y + 0.5);
   ctx.strokeStyle = 'rgba(68,136,255,0.3)';
   ctx.lineWidth = 1;
   ctx.setLineDash([4, 4]);
-  ctx.beginPath(); ctx.arc(sx, sy, range * cz, 0, Math.PI * 2); ctx.stroke();
+  ctx.beginPath(); ctx.arc(sx, sy, rad, 0, Math.PI * 2); ctx.stroke();
   ctx.setLineDash([]);
 }
 
@@ -250,6 +264,7 @@ function roundRect(x, y, w, h, r) {
 }
 
 export function screenToGrid(sx, sy) {
+  if (!(cz > 0) || !Number.isFinite(sx) || !Number.isFinite(sy)) return { x: -1, y: -1 };
   const gx = Math.floor((sx - state.offsetX) / cz);
   const gy = Math.floor((sy - state.offsetY) / cz);
   return { x: gx, y: gy };

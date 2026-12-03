@@ -23,15 +23,22 @@ class ParticleSystem {
         }
         
         this.ctx = this.canvas.getContext('2d');
+        if (!this.ctx) {
+            console.warn(`ParticleSystem: 2D context unavailable for #${canvasId}`);
+            return;
+        }
         this.particles = [];
         this.particlePool = []; // Object pool for recycling
         this.maxParticles = 300; // Hard cap for h(x) >= 0
         this.mousePos = { x: 0, y: 0 };
         this.isTabVisible = true;
         this.isInViewport = true;
+        this.isDestroyed = false;
         this.animationId = null;
         this.resizeTimeout = null;
         this.lastDpr = window.devicePixelRatio || 1;
+        this._lastScrollTime = null;
+        this._lastScrollY = null;
         
         // Bound event handlers for cleanup
         this._boundResize = this._debouncedResize.bind(this);
@@ -69,18 +76,24 @@ class ParticleSystem {
     }
     
     resize() {
-        const dpr = window.devicePixelRatio || 1;
+        if (!this.canvas || !this.ctx) return;
+        const dpr = Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+            ? window.devicePixelRatio
+            : 1;
         this.lastDpr = dpr;
-        
-        this.canvas.width = window.innerWidth * dpr;
-        this.canvas.height = window.innerHeight * dpr;
-        this.canvas.style.width = window.innerWidth + 'px';
-        this.canvas.style.height = window.innerHeight + 'px';
+
+        const w = Number.isFinite(window.innerWidth) && window.innerWidth > 0 ? window.innerWidth : 0;
+        const h = Number.isFinite(window.innerHeight) && window.innerHeight > 0 ? window.innerHeight : 0;
+
+        this.canvas.width = Math.round(w * dpr);
+        this.canvas.height = Math.round(h * dpr);
+        this.canvas.style.width = w + 'px';
+        this.canvas.style.height = h + 'px';
         this.ctx.setTransform(1, 0, 0, 1, 0, 0); // Reset transform
         this.ctx.scale(dpr, dpr);
-        
-        this.width = window.innerWidth;
-        this.height = window.innerHeight;
+
+        this.width = w;
+        this.height = h;
     }
     
     _debouncedResize() {
@@ -88,44 +101,43 @@ class ParticleSystem {
             clearTimeout(this.resizeTimeout);
         }
         this.resizeTimeout = setTimeout(() => {
-            // Check if DPR changed (moved between displays)
-            const newDpr = window.devicePixelRatio || 1;
-            if (newDpr !== this.lastDpr) {
-                this.resize();
-            } else {
-                this.resize();
-            }
+            this.resizeTimeout = null;
+            if (this.isDestroyed) return;
+            this.resize();
             this.createParticles();
         }, 150); // Fibonacci-adjacent debounce
     }
-    
+
     _onMouseMove(e) {
         this.mousePos.x = e.clientX;
         this.mousePos.y = e.clientY;
     }
-    
+
     _onVisibilityChange() {
         this.isTabVisible = !document.hidden;
-        if (this.isVisible && !this.animationId) {
+        if (this.isVisible && !this.isDestroyed && !this.animationId) {
             this.animate();
         }
     }
-    
+
     _onScroll() {
+        if (this.isDestroyed) return;
         // Emit particles based on scroll velocity
         const now = performance.now();
-        if (!this._lastScrollTime) this._lastScrollTime = now;
-        if (!this._lastScrollY) this._lastScrollY = window.scrollY;
-        
+        const currentScrollY = window.scrollY || 0;
+        if (this._lastScrollTime === null) this._lastScrollTime = now;
+        if (this._lastScrollY === null) this._lastScrollY = currentScrollY;
+
         const dt = now - this._lastScrollTime;
         if (dt > 50) { // Throttle
-            const velocity = Math.abs(window.scrollY - this._lastScrollY) / dt * 1000;
+            const deltaY = currentScrollY - this._lastScrollY;
+            const velocity = Math.abs(deltaY) / dt * 1000;
             this._lastScrollTime = now;
-            this._lastScrollY = window.scrollY;
-            
+            this._lastScrollY = currentScrollY;
+
             if (velocity > 500 && this.particles.length < this.maxParticles - 5) {
                 const count = Math.min(3, Math.floor(velocity / 500));
-                const direction = window.scrollY > this._lastScrollY ? 1 : -1;
+                const direction = deltaY > 0 ? 1 : -1;
                 for (let i = 0; i < count; i++) {
                     this.emit(
                         Math.random() * this.width,
@@ -137,23 +149,28 @@ class ParticleSystem {
             }
         }
     }
-    
+
     createParticles() {
-        const particleCount = Math.min(150, Math.floor((this.width * this.height) / 15000));
+        const w = Number.isFinite(this.width) ? Math.max(0, this.width) : 0;
+        const h = Number.isFinite(this.height) ? Math.max(0, this.height) : 0;
+        const particleCount = Math.min(150, Math.floor((w * h) / 15000));
         this.particles = [];
         this.particlePool = [];
-        
+
         for (let i = 0; i < particleCount; i++) {
             this.particles.push(this.createParticle());
         }
     }
-    
+
     createParticle(x, y, overrides = {}) {
         // Try to reuse from pool
         let particle = this.particlePool.pop();
-        
+
         const colorKeys = Object.keys(this.colors);
-        const colorKey = overrides.colorKey || colorKeys[Math.floor(Math.random() * colorKeys.length)];
+        const requestedKey = overrides.colorKey;
+        const colorKey = (typeof requestedKey === 'string' && Object.prototype.hasOwnProperty.call(this.colors, requestedKey))
+            ? requestedKey
+            : colorKeys[Math.floor(Math.random() * colorKeys.length)];
         const color = this.colors[colorKey];
         
         if (particle) {
@@ -198,16 +215,18 @@ class ParticleSystem {
         window.addEventListener('scroll', this._boundScroll, { passive: true });
         
         // Intersection Observer for performance
-        this._observer = new IntersectionObserver((entries) => {
-            entries.forEach(entry => {
-                this.isInViewport = entry.isIntersecting;
-                if (this.isVisible && !this.animationId) {
-                    this.animate();
-                }
+        if (typeof IntersectionObserver === 'function') {
+            this._observer = new IntersectionObserver((entries) => {
+                entries.forEach(entry => {
+                    this.isInViewport = entry.isIntersecting;
+                    if (this.isVisible && !this.isDestroyed && !this.animationId) {
+                        this.animate();
+                    }
+                });
             });
-        });
-        
-        this._observer.observe(this.canvas);
+
+            this._observer.observe(this.canvas);
+        }
     }
     
     // Spatial grid helpers
@@ -293,25 +312,28 @@ class ParticleSystem {
     }
     
     drawParticle(particle) {
+        if (!this.ctx || !particle || !particle.color) return;
+        const rad = Number.isFinite(particle.radius) && particle.radius > 0 ? particle.radius : 0;
+        if (!(rad > 0) || !Number.isFinite(particle.x) || !Number.isFinite(particle.y)) return;
         const { r, g, b } = particle.color;
-        
+
         // Glow effect
         const gradient = this.ctx.createRadialGradient(
             particle.x, particle.y, 0,
-            particle.x, particle.y, particle.radius * 3
+            particle.x, particle.y, rad * 3
         );
         gradient.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${particle.currentAlpha})`);
         gradient.addColorStop(0.5, `rgba(${r}, ${g}, ${b}, ${particle.currentAlpha * 0.3})`);
         gradient.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
-        
+
         this.ctx.beginPath();
-        this.ctx.arc(particle.x, particle.y, particle.radius * 3, 0, Math.PI * 2);
+        this.ctx.arc(particle.x, particle.y, rad * 3, 0, Math.PI * 2);
         this.ctx.fillStyle = gradient;
         this.ctx.fill();
-        
+
         // Core
         this.ctx.beginPath();
-        this.ctx.arc(particle.x, particle.y, particle.radius, 0, Math.PI * 2);
+        this.ctx.arc(particle.x, particle.y, rad, 0, Math.PI * 2);
         this.ctx.fillStyle = `rgba(${r}, ${g}, ${b}, ${particle.currentAlpha})`;
         this.ctx.fill();
     }
@@ -362,20 +384,20 @@ class ParticleSystem {
     }
     
     animate() {
-        if (!this.isVisible) {
+        if (!this.isVisible || this.isDestroyed || !this.ctx) {
             this.animationId = null;
             return;
         }
-        
+
         // Clear canvas
         this.ctx.clearRect(0, 0, this.width, this.height);
-        
+
         // Update and draw particles, removing dead ones
         const aliveParticles = [];
         for (let i = 0; i < this.particles.length; i++) {
             const particle = this.particles[i];
             const alive = this.updateParticle(particle, i);
-            
+
             if (alive) {
                 this.drawParticle(particle);
                 aliveParticles.push(particle);
@@ -385,66 +407,73 @@ class ParticleSystem {
             }
         }
         this.particles = aliveParticles;
-        
+
         // Draw connections
         this.drawConnections();
-        
+
         this.animationId = requestAnimationFrame(() => this.animate());
     }
-    
+
     // Public method to emit particles from a point
     emit(x, y, count = 10, color = 'cyan') {
+        if (this.isDestroyed || !Number.isFinite(x) || !Number.isFinite(y)) return;
+        const safeCount = Number.isFinite(count) ? Math.max(0, Math.floor(count)) : 0;
         // Enforce cap
         const available = this.maxParticles - this.particles.length;
-        const actualCount = Math.min(count, available);
-        
+        const actualCount = Math.min(safeCount, available);
+
         if (actualCount <= 0) return;
-        
-        const colorObj = this.colors[color] || this.colors.cyan;
-        
+
+        const safeColorKey = (typeof color === 'string' && Object.prototype.hasOwnProperty.call(this.colors, color))
+            ? color
+            : 'cyan';
+
         for (let i = 0; i < actualCount; i++) {
             const angle = (Math.PI * 2 / actualCount) * i + Math.random() * 0.5;
             const speed = 2 + Math.random() * 2;
-            
+
             const particle = this.createParticle(x, y, {
                 vx: Math.cos(angle) * speed,
                 vy: Math.sin(angle) * speed,
                 radius: Math.random() * 3 + 2,
-                colorKey: color,
+                colorKey: safeColorKey,
                 alpha: 0.8,
                 life: 1,
                 decay: 0.015,
                 isEmitted: true
             });
-            
+
             this.particles.push(particle);
         }
     }
-    
+
     destroy() {
+        this.isDestroyed = true;
+
         // Cancel animation
         if (this.animationId) {
             cancelAnimationFrame(this.animationId);
             this.animationId = null;
         }
-        
+
         // Clear resize timeout
         if (this.resizeTimeout) {
             clearTimeout(this.resizeTimeout);
+            this.resizeTimeout = null;
         }
-        
+
         // Remove event listeners
         window.removeEventListener('resize', this._boundResize);
         window.removeEventListener('mousemove', this._boundMouseMove);
         document.removeEventListener('visibilitychange', this._boundVisibilityChange);
         window.removeEventListener('scroll', this._boundScroll);
-        
+
         // Disconnect observer
         if (this._observer) {
             this._observer.disconnect();
             this._observer = null;
         }
-        
+
         // Clear particles
         this.particles = [];
         this.particlePool = [];
