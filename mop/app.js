@@ -40,34 +40,49 @@
     let isPlaying = false;
     let currentMovement = 0;
 
+    function getDuration() {
+        return Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : DURATION;
+    }
+
     // =========================================================================
     // UTILITIES
     // =========================================================================
-    
+
     function formatTime(seconds) {
+        if (!Number.isFinite(seconds) || seconds < 0) return '0:00';
         const mins = Math.floor(seconds / 60);
         const secs = Math.floor(seconds % 60);
         return `${mins}:${secs.toString().padStart(2, '0')}`;
     }
 
+    function setPlayingUI(playing) {
+        isPlaying = playing;
+        playBtn.classList.toggle('playing', playing);
+        playBtn.setAttribute('aria-label', playing ? 'Pause' : 'Play');
+    }
+
     // =========================================================================
     // PLAYBACK CONTROL
     // =========================================================================
-    
+
     function togglePlay() {
         if (isPlaying) {
             audio.pause();
-            playBtn.classList.remove('playing');
-            playBtn.setAttribute('aria-label', 'Play');
+            setPlayingUI(false);
         } else {
-            audio.play().catch(e => {
-                console.error('Audio play failed:', e);
-            });
-            playBtn.classList.add('playing');
-            playBtn.setAttribute('aria-label', 'Pause');
+            setPlayingUI(true);
+            const playPromise = audio.play();
+            if (playPromise && typeof playPromise.catch === 'function') {
+                playPromise.catch(e => {
+                    console.error('Audio play failed:', e);
+                    setPlayingUI(false);
+                });
+            }
         }
-        isPlaying = !isPlaying;
     }
+
+    audio.addEventListener('play', () => setPlayingUI(true));
+    audio.addEventListener('pause', () => setPlayingUI(false));
 
     // Play button
     playBtn.addEventListener('click', togglePlay);
@@ -89,29 +104,31 @@
     // =========================================================================
     // PROGRESS BAR
     // =========================================================================
-    
+
+    function seekFromEvent(e) {
+        const rect = progressBar.getBoundingClientRect();
+        if (!(rect.width > 0)) return;
+        const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+        const nextTime = pct * getDuration();
+        if (Number.isFinite(nextTime)) {
+            audio.currentTime = nextTime;
+        }
+    }
+
     if (progressBar) {
-        progressBar.addEventListener('click', (e) => {
-            const rect = progressBar.getBoundingClientRect();
-            const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-            audio.currentTime = pct * DURATION;
-        });
+        progressBar.addEventListener('click', seekFromEvent);
 
         // Drag support
         let isDragging = false;
 
         progressBar.addEventListener('mousedown', (e) => {
             isDragging = true;
-            const rect = progressBar.getBoundingClientRect();
-            const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-            audio.currentTime = pct * DURATION;
+            seekFromEvent(e);
         });
 
         document.addEventListener('mousemove', (e) => {
             if (!isDragging) return;
-            const rect = progressBar.getBoundingClientRect();
-            const pct = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-            audio.currentTime = pct * DURATION;
+            seekFromEvent(e);
         });
 
         document.addEventListener('mouseup', () => {
@@ -122,14 +139,20 @@
     // =========================================================================
     // VOLUME CONTROL
     // =========================================================================
-    
+
+    function clampVolume(raw) {
+        const num = Number(raw);
+        if (!Number.isFinite(num)) return 1;
+        return Math.max(0, Math.min(1, num));
+    }
+
     if (volumeSlider) {
         volumeSlider.addEventListener('input', (e) => {
-            const vol = e.target.value / 100;
+            const vol = clampVolume(Number(e.target.value) / 100);
             audio.volume = vol;
             updateVolumeIcon(vol, audio.muted);
         });
-        audio.volume = volumeSlider.value / 100;
+        audio.volume = clampVolume(Number(volumeSlider.value) / 100);
     }
 
     if (volumeIcon) {
@@ -153,28 +176,27 @@
     // =========================================================================
     // AUDIO EVENTS
     // =========================================================================
-    
+
     audio.addEventListener('timeupdate', () => {
-        const currentTimeSec = audio.currentTime;
-        const progress = (currentTimeSec / DURATION) * 100;
-        
+        const dur = getDuration();
+        const currentTimeSec = Number.isFinite(audio.currentTime) && audio.currentTime >= 0 ? audio.currentTime : 0;
+        const progress = Math.max(0, Math.min(100, (currentTimeSec / dur) * 100));
+
         if (progressFill) {
-            progressFill.style.width = `${Math.min(progress, 100)}%`;
+            progressFill.style.width = `${progress}%`;
         }
         if (timeDisplay) {
-            timeDisplay.textContent = `${formatTime(currentTimeSec)} / ${formatTime(DURATION)}`;
+            timeDisplay.textContent = `${formatTime(currentTimeSec)} / ${formatTime(dur)}`;
         }
     });
 
     audio.addEventListener('ended', () => {
-        isPlaying = false;
-        playBtn.classList.remove('playing');
-        playBtn.setAttribute('aria-label', 'Play');
+        setPlayingUI(false);
         if (progressFill) progressFill.style.width = '0%';
     });
 
     audio.addEventListener('loadedmetadata', () => {
-        const dur = audio.duration || DURATION;
+        const dur = getDuration();
         if (timeDisplay) {
             timeDisplay.textContent = `0:00 / ${formatTime(dur)}`;
         }
@@ -194,33 +216,38 @@
     // =========================================================================
     // KEYBOARD CONTROLS
     // =========================================================================
-    
+
     document.addEventListener('keydown', (e) => {
-        // Don't intercept if user is typing in an input
-        if (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA') return;
-        
+        // Don't intercept if user is typing or holding modifier keys
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        const t = e.target;
+        if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+
+        const dur = getDuration();
+        const cur = Number.isFinite(audio.currentTime) ? audio.currentTime : 0;
+
         if (e.code === 'Space') {
             e.preventDefault();
             togglePlay();
         }
         if (e.code === 'ArrowRight') {
             e.preventDefault();
-            audio.currentTime = Math.min(audio.currentTime + 5, DURATION);
+            audio.currentTime = Math.min(cur + 5, dur);
         }
         if (e.code === 'ArrowLeft') {
             e.preventDefault();
-            audio.currentTime = Math.max(audio.currentTime - 5, 0);
+            audio.currentTime = Math.max(cur - 5, 0);
         }
         if (e.code === 'ArrowUp') {
             e.preventDefault();
-            const newVol = Math.min(1, audio.volume + 0.1);
+            const newVol = clampVolume(audio.volume + 0.1);
             audio.volume = newVol;
             if (volumeSlider) volumeSlider.value = newVol * 100;
             updateVolumeIcon(newVol, audio.muted);
         }
         if (e.code === 'ArrowDown') {
             e.preventDefault();
-            const newVol = Math.max(0, audio.volume - 0.1);
+            const newVol = clampVolume(audio.volume - 0.1);
             audio.volume = newVol;
             if (volumeSlider) volumeSlider.value = newVol * 100;
             updateVolumeIcon(newVol, audio.muted);
@@ -234,12 +261,12 @@
     // =========================================================================
     // SCROLL HANDLING
     // =========================================================================
-    
+
     function updateScroll() {
-        const scrollTop = window.pageYOffset;
+        const scrollTop = window.pageYOffset || window.scrollY || 0;
         const docHeight = document.documentElement.scrollHeight - window.innerHeight;
-        const progress = docHeight > 0 ? scrollTop / docHeight : 0;
-        
+        const progress = docHeight > 0 ? Math.max(0, Math.min(1, scrollTop / docHeight)) : 0;
+
         if (progressBarTop) {
             progressBarTop.style.width = `${progress * 100}%`;
         }
@@ -275,19 +302,22 @@
     // =========================================================================
     // INTERSECTION OBSERVER FOR ANIMATIONS
     // =========================================================================
-    
-    const observerOptions = { threshold: 0.1, rootMargin: '0px 0px -10% 0px' };
-    const observer = new IntersectionObserver((entries) => {
-        entries.forEach(entry => {
-            if (entry.isIntersecting) {
-                entry.target.classList.add('visible');
-            }
-        });
-    }, observerOptions);
 
-    document.querySelectorAll('.movement, .technique-card, .instrument-section, .transformation-card').forEach(el => {
-        observer.observe(el);
-    });
+    const revealTargets = document.querySelectorAll('.movement, .technique-card, .instrument-section, .transformation-card');
+    if (typeof IntersectionObserver === 'function') {
+        const observerOptions = { threshold: 0.1, rootMargin: '0px 0px -10% 0px' };
+        const observer = new IntersectionObserver((entries) => {
+            entries.forEach(entry => {
+                if (entry.isIntersecting) {
+                    entry.target.classList.add('visible');
+                }
+            });
+        }, observerOptions);
+
+        revealTargets.forEach(el => observer.observe(el));
+    } else {
+        revealTargets.forEach(el => el.classList.add('visible'));
+    }
 
     // =========================================================================
     // TITLE ANIMATION

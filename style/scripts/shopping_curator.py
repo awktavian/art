@@ -23,6 +23,7 @@ import logging
 import os
 import re
 import sys
+import tempfile
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any, Optional
@@ -338,42 +339,92 @@ PRODUCTS = [
 
 
 # =============================================================================
-# URL Validation
+# URL Validation & Safety Helpers
 # =============================================================================
+def is_safe_http_url(url: str) -> bool:
+    """Allow only http/https URLs with a non-empty host and no control chars."""
+    if not isinstance(url, str):
+        return False
+    cleaned = url.strip()
+    if not cleaned or any(ord(ch) < 32 for ch in cleaned):
+        return False
+    parsed = urlparse(cleaned)
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
+
+
+def resolve_safe_dest(base_dir: Path, rel_path: str) -> Path | None:
+    """Resolve a relative path safely inside base_dir, rejecting traversal."""
+    if not isinstance(rel_path, str) or not rel_path.strip() or "\x00" in rel_path:
+        return None
+    rel = Path(rel_path)
+    if rel.is_absolute():
+        return None
+    base_resolved = base_dir.resolve()
+    dest = (base_resolved / rel).resolve()
+    try:
+        dest.relative_to(base_resolved)
+    except ValueError:
+        return None
+    return dest
+
+
+def _atomic_write_bytes(dest: Path, data: bytes) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp_path, dest)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _atomic_write_json(dest: Path, payload: object) -> None:
+    _atomic_write_bytes(dest, json.dumps(payload, indent=2).encode("utf-8"))
+
+
 def is_search_url(url: str) -> bool:
     """Check if URL is a forbidden search URL."""
-    parsed = urlparse(url)
-    domain = parsed.netloc.lower()
-    
-    # Allow trusted search domains
+    if not isinstance(url, str) or not url.strip():
+        return True
+    parsed = urlparse(url.strip())
+    hostname = (parsed.hostname or "").lower()
+
+    # Allow trusted search domains via exact or subdomain match (never substring)
     for trusted in TRUSTED_SEARCH_DOMAINS:
-        if trusted in domain:
+        t = trusted.lower().lstrip(".")
+        if hostname == t or hostname.endswith("." + t):
             return False
-    
+
     # Check forbidden patterns
     for pattern in FORBIDDEN_URL_PATTERNS:
         if re.search(pattern, url):
             return True
-    
+
     return False
 
 
 async def verify_url(url: str, timeout: float = 15.0) -> tuple[int, str]:
     """Verify a URL returns 200 OK.
-    
+
     Returns (status_code, error_message).
     """
+    if not is_safe_http_url(url):
+        return -1, "INVALID_URL_SCHEME"
+
     # First check if it's a forbidden search URL
     if is_search_url(url):
         return -1, "SEARCH_URL_FORBIDDEN"
-    
+
     headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
     }
-    
+
     try:
         async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            response = await client.get(url, headers=headers)
+            response = await client.get(url.strip(), headers=headers)
             return response.status_code, ""
     except httpx.TimeoutException:
         return -2, "TIMEOUT"
@@ -421,6 +472,47 @@ async def verify_all_urls() -> list[dict]:
     return results
 
 
+def _parse_yes_no(line: str, prefix: str) -> bool:
+    value = line[len(prefix):].strip().upper()
+    return bool(re.match(r"^YES\b", value))
+
+
+def parse_gemini_verification(data: Any) -> dict[str, Any]:
+    """Safely parse Gemini generateContent response without IndexError or YES substring bugs."""
+    if not isinstance(data, dict):
+        return {"error": "Invalid Gemini response", "verified": False}
+    candidates = data.get("candidates")
+    if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+        return {"error": "No candidates in Gemini response", "verified": False}
+    content = candidates[0].get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    if not isinstance(parts, list) or not parts or not isinstance(parts[0], dict):
+        return {"error": "No text parts in Gemini response", "verified": False}
+    text = parts[0].get("text", "")
+    if not isinstance(text, str):
+        text = ""
+
+    result: dict[str, Any] = {
+        "matches": False,
+        "description": "",
+        "quality": False,
+        "raw": text,
+    }
+
+    for raw_line in text.strip().split("\n"):
+        line = raw_line.strip()
+        upper = line.upper()
+        if upper.startswith("MATCH:"):
+            result["matches"] = _parse_yes_no(line, "MATCH:")
+        elif upper.startswith("DESCRIPTION:"):
+            result["description"] = line[len("DESCRIPTION:"):].strip()
+        elif upper.startswith("QUALITY:"):
+            result["quality"] = _parse_yes_no(line, "QUALITY:")
+
+    result["verified"] = result["matches"] and result["quality"]
+    return result
+
+
 # =============================================================================
 # Image Verification with Gemini
 # =============================================================================
@@ -432,23 +524,23 @@ async def verify_image_with_gemini(
     """Verify an image using Gemini VLM with improved prompt."""
     if not api_key:
         return {"error": "No API key", "verified": False}
-    
+
     if not image_path.exists():
         return {"error": "File not found", "verified": False}
-    
+
     try:
         with open(image_path, "rb") as f:
             image_data = f.read()
         image_b64 = base64.b64encode(image_data).decode()
     except Exception as e:
         return {"error": f"Failed to read: {e}", "verified": False}
-    
+
     try:
-        img = Image.open(image_path)
-        mime_type = f"image/{img.format.lower()}" if img.format else "image/jpeg"
-    except:
+        with Image.open(image_path) as img:
+            mime_type = f"image/{img.format.lower()}" if img.format else "image/jpeg"
+    except (OSError, ValueError):
         mime_type = "image/jpeg"
-    
+
     # Improved prompt for better accuracy
     prompt = f"""You are verifying product images for an e-commerce fashion gallery.
 
@@ -471,8 +563,9 @@ MATCH: YES or NO
 DESCRIPTION: [your description]
 QUALITY: YES or NO"""
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-exp:generateContent?key={api_key}"
-    
+    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash-exp:generateContent"
+    req_headers = {"x-goog-api-key": api_key}
+
     payload = {
         "contents": [{
             "parts": [
@@ -482,14 +575,14 @@ QUALITY: YES or NO"""
         }],
         "generationConfig": {"temperature": 0.1, "maxOutputTokens": 300}
     }
-    
+
     # Retry with exponential backoff for rate limiting
     max_retries = 3
     data = None
     for attempt in range(max_retries):
         try:
             async with httpx.AsyncClient(timeout=60.0) as client:
-                response = await client.post(url, json=payload)
+                response = await client.post(url, headers=req_headers, json=payload)
                 if response.status_code == 429:
                     wait_time = 2 ** (attempt + 1)
                     logger.warning(f"Rate limited, waiting {wait_time}s...")
@@ -506,54 +599,31 @@ QUALITY: YES or NO"""
             return {"error": str(e), "verified": False}
         except Exception as e:
             return {"error": str(e), "verified": False}
-    
+
     if data is None:
         return {"error": "Rate limited after retries", "verified": False}
-    
-    try:
-        text = data.get("candidates", [{}])[0].get("content", {}).get("parts", [{}])[0].get("text", "")
-        
-        result = {
-            "matches": False,
-            "description": "",
-            "quality": False,
-            "raw": text,
-        }
-        
-        for line in text.strip().split("\n"):
-            line = line.strip()
-            if line.startswith("MATCH:"):
-                result["matches"] = "YES" in line.upper()
-            elif line.startswith("DESCRIPTION:"):
-                result["description"] = line.replace("DESCRIPTION:", "").strip()
-            elif line.startswith("QUALITY:"):
-                result["quality"] = "YES" in line.upper()
-        
-        result["verified"] = result["matches"] and result["quality"]
-        return result
-        
-    except Exception as e:
-        return {"error": str(e), "verified": False}
+
+    return parse_gemini_verification(data)
 
 
 async def verify_all_images(api_key: str) -> list[dict]:
     """Verify all product images."""
     results = []
-    
+
     print("\n" + "=" * 70)
     print("IMAGE VERIFICATION (Gemini VLM)")
     print("=" * 70 + "\n")
-    
+
     for product in PRODUCTS:
-        image_path = IMAGES_PATH / product.local_image
-        
-        if not image_path.exists():
+        image_path = resolve_safe_dest(IMAGES_PATH, product.local_image)
+
+        if image_path is None or not image_path.exists():
             print(f"❌ {product.brand:<15} {product.name:<20} | MISSING")
             results.append({
                 "id": product.id,
                 "brand": product.brand,
                 "name": product.name,
-                "status": "missing",
+                "status": "invalid_path" if image_path is None else "missing",
                 "verified": False,
             })
             continue
@@ -676,34 +746,37 @@ async def search_images_ddg(query: str, max_results: int = 10) -> list[dict]:
 
 async def download_image(url: str) -> tuple[bytes | None, str]:
     """Download an image from URL."""
+    if not is_safe_http_url(url):
+        return None, "Invalid URL scheme"
+
     headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
         "Accept": "image/*,*/*",
     }
-    
+
     try:
         async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
-            response = await client.get(url, headers=headers)
+            response = await client.get(url.strip(), headers=headers)
             response.raise_for_status()
-            
+
             content = response.content
             content_type = response.headers.get("content-type", "")
-            
+
             if "text/html" in content_type:
                 return None, "URL returned HTML"
-            
+
             if len(content) < 5000:
                 return None, f"Too small ({len(content)} bytes)"
-            
+
             try:
-                img = Image.open(io.BytesIO(content))
-                if img.width < 300 or img.height < 300:
-                    return None, f"Dimensions too small: {img.width}x{img.height}"
-            except:
+                with Image.open(io.BytesIO(content)) as img:
+                    if img.width < 300 or img.height < 300:
+                        return None, f"Dimensions too small: {img.width}x{img.height}"
+            except (OSError, ValueError):
                 return None, "Invalid image data"
-            
+
             return content, ""
-            
+
     except Exception as e:
         return None, str(e)[:50]
 
@@ -712,29 +785,32 @@ async def fix_failed_image(product: Product, api_key: str, dry_run: bool = False
     """Find and download a verified image for a product."""
     logger.info(f"🔍 Searching for: {product.brand} {product.name}")
     logger.info(f"   Query: {product.search_query}")
-    
+
+    output_path = resolve_safe_dest(IMAGES_PATH, product.local_image)
+    if output_path is None:
+        return {"success": False, "error": f"Unsafe local_image path: {product.local_image!r}"}
+
     candidates = await search_images_ddg(product.search_query, max_results=12)
-    
+
     if not candidates:
         return {"success": False, "error": "No search results"}
-    
+
     logger.info(f"   Found {len(candidates)} candidates")
-    
+
     for i, candidate in enumerate(candidates):
         url = candidate["url"]
         logger.info(f"   [{i+1}/{len(candidates)}] {url[:50]}...")
-        
+
         content, error = await download_image(url)
         if not content:
             logger.info(f"      ❌ Download failed: {error}")
             continue
-        
+
         # Save temporarily and verify
-        import tempfile
         with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as f:
             f.write(content)
             temp_path = Path(f.name)
-        
+
         try:
             result = await verify_image_with_gemini(
                 temp_path,
@@ -742,19 +818,17 @@ async def fix_failed_image(product: Product, api_key: str, dry_run: bool = False
                 api_key
             )
         finally:
-            temp_path.unlink()
-        
+            temp_path.unlink(missing_ok=True)
+
         if result.get("verified"):
             logger.info(f"      ✅ VERIFIED: {result.get('description', '')[:40]}")
-            
+
             if dry_run:
                 return {"success": True, "dry_run": True, "url": url}
-            
-            # Save the image
-            output_path = IMAGES_PATH / product.local_image
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            output_path.write_bytes(content)
-            
+
+            # Save the image atomically
+            _atomic_write_bytes(output_path, content)
+
             return {
                 "success": True,
                 "url": url,
@@ -764,9 +838,9 @@ async def fix_failed_image(product: Product, api_key: str, dry_run: bool = False
         else:
             desc = result.get("description", "No match")[:40]
             logger.info(f"      ❌ Rejected: {desc}")
-        
+
         await asyncio.sleep(0.3)
-    
+
     return {"success": False, "error": "No verified images found"}
 
 
@@ -844,7 +918,7 @@ async def full_audit(api_key: str) -> None:
             if not r.get("verified"):
                 print(f"    - {r['brand']} {r['name']}: {r.get('description', 'Not verified')[:40]}")
     
-    # Save report
+    # Save report atomically
     DATA_PATH.mkdir(parents=True, exist_ok=True)
     report = {
         "urls": url_results,
@@ -855,8 +929,7 @@ async def full_audit(api_key: str) -> None:
             "images_ok": img_ok,
         }
     }
-    with open(DATA_PATH / "audit_report.json", "w") as f:
-        json.dump(report, f, indent=2)
+    _atomic_write_json(DATA_PATH / "audit_report.json", report)
     
     print(f"\n📄 Report saved to: {DATA_PATH / 'audit_report.json'}")
 

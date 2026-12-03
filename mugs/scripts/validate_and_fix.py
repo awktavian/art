@@ -6,10 +6,13 @@ Finds working URLs and downloads real product images.
 
 import asyncio
 import json
+import os
 import re
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 import httpx
 
 # Products to validate - extracted from index.html
@@ -116,14 +119,55 @@ ALTERNATIVE_URLS = {
 }
 
 
+def is_safe_http_url(url: str) -> bool:
+    """Allow only http/https URLs with a non-empty host and no control chars."""
+    if not isinstance(url, str):
+        return False
+    cleaned = url.strip()
+    if not cleaned or any(ord(ch) < 32 for ch in cleaned):
+        return False
+    parsed = urlparse(cleaned)
+    return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
+
+
+_SOFT_404_TITLE_RE = re.compile(
+    r"<(?:title|h1)[^>]*>[^<]*(?:404|page\s+not\s+found|not\s+found)[^<]*</(?:title|h1)>",
+    re.IGNORECASE,
+)
+
+
+def is_soft_404(html_text: str) -> bool:
+    """Detect soft-404 pages without false positives on prices/SKUs containing '404'."""
+    if not isinstance(html_text, str):
+        return False
+    if _SOFT_404_TITLE_RE.search(html_text):
+        return True
+    lower = html_text.lower()
+    return "page not found" in lower or "error 404" in lower or "404 not found" in lower
+
+
+def _atomic_write_text(dest: Path, text: str) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(dest.parent), prefix=f".{dest.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp_path, dest)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 async def check_url(client: httpx.AsyncClient, url: str) -> tuple[bool, int, str]:
     """Check if URL is accessible. Returns (success, status_code, final_url)."""
+    if not is_safe_http_url(url):
+        return False, 0, "Invalid URL scheme"
     try:
-        resp = await client.get(url, follow_redirects=True, timeout=15.0)
-        # Check for common error patterns
+        resp = await client.get(url.strip(), follow_redirects=True, timeout=15.0)
+        # Check for soft-404 error patterns without matching arbitrary '404' digits
         if resp.status_code == 200:
-            text = resp.text.lower()
-            if "page not found" in text or "404" in text or "oops" in text:
+            if is_soft_404(resp.text):
                 return False, 404, str(resp.url)
         return resp.status_code == 200, resp.status_code, str(resp.url)
     except Exception as e:
@@ -133,18 +177,18 @@ async def check_url(client: httpx.AsyncClient, url: str) -> tuple[bool, int, str
 async def validate_products():
     """Validate all product URLs."""
     results = []
-    
+
     headers = {
         "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
     }
-    
+
     async with httpx.AsyncClient(headers=headers) as client:
         for product in PRODUCTS:
             print(f"\n🔍 Checking: {product['name']}")
-            
+
             # Check primary URL
             success, status, final_url = await check_url(client, product["url"])
-            
+
             result = {
                 **product,
                 "url_works": success,
@@ -152,7 +196,7 @@ async def validate_products():
                 "final_url": final_url,
                 "working_url": product["url"] if success else None,
             }
-            
+
             # If primary URL fails, try alternatives
             if not success and product["id"] in ALTERNATIVE_URLS:
                 print(f"   ❌ Primary URL failed ({status}), trying alternatives...")
@@ -162,17 +206,19 @@ async def validate_products():
                         print(f"   ✅ Found working alternative: {alt_url}")
                         result["working_url"] = alt_url
                         result["url_works"] = True
+                        result["status_code"] = alt_status
+                        result["final_url"] = alt_final
                         break
                     await asyncio.sleep(0.5)  # Be polite
-            
+
             if result["url_works"]:
                 print(f"   ✅ URL works: {result['working_url']}")
             else:
                 print(f"   ❌ No working URL found")
-            
+
             results.append(result)
             await asyncio.sleep(1)  # Rate limit
-    
+
     return results
 
 
@@ -211,17 +257,15 @@ async def main():
     
     results = await validate_products()
     
-    # Save results
+    # Save results atomically
     output_dir = Path(__file__).parent.parent
-    
-    with open(output_dir / "url_validation.json", "w") as f:
-        json.dump(results, f, indent=2)
-    
+
+    _atomic_write_text(output_dir / "url_validation.json", json.dumps(results, indent=2))
+
     report = generate_report(results)
     print("\n" + report)
-    
-    with open(output_dir / "validation_report.txt", "w") as f:
-        f.write(report)
+
+    _atomic_write_text(output_dir / "validation_report.txt", report)
     
     print(f"\n📄 Results saved to {output_dir}")
 

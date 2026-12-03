@@ -29,11 +29,39 @@ class SwarmVisualization {
         this.isDestroyed = false;
         
         this._pulseAnimationId = null;
+        this._timers = new Set();
         this._boundResize = this._onResize.bind(this);
-        
+        this._boundClick = this._onContainerClick.bind(this);
+        this._boundKeydown = this._onContainerKeydown.bind(this);
+
         this.positions = this.calculateHexPositions();
-        
+
         this.init();
+    }
+
+    _schedule(fn, delay) {
+        const id = setTimeout(() => {
+            this._timers.delete(id);
+            if (this.isDestroyed) return;
+            fn();
+        }, delay);
+        this._timers.add(id);
+        return id;
+    }
+
+    _onContainerClick(e) {
+        const node = e.target && e.target.closest ? e.target.closest('.browser-node') : null;
+        if (node) {
+            this.activateNode(parseInt(node.dataset.index, 10));
+        }
+    }
+
+    _onContainerKeydown(e) {
+        const node = e.target && e.target.closest ? e.target.closest('.browser-node') : null;
+        if (node && (e.key === 'Enter' || e.key === ' ')) {
+            e.preventDefault();
+            this.activateNode(parseInt(node.dataset.index, 10));
+        }
     }
     
     calculateHexPositions() {
@@ -81,9 +109,9 @@ class SwarmVisualization {
         this.createNodes();
         this.createConnectionsSVG();
         this.bindEvents();
-        setTimeout(() => this.bootSequence(), 1000);
+        this._schedule(() => this.bootSequence(), 1000);
     }
-    
+
     showLoadingSkeleton() {
         const skeleton = document.createElement('div');
         skeleton.className = 'swarm-loading-skeleton';
@@ -92,12 +120,12 @@ class SwarmVisualization {
         this.container.appendChild(skeleton);
         this._loadingSkeleton = skeleton;
     }
-    
+
     hideLoadingSkeleton() {
         if (this._loadingSkeleton) {
             this._loadingSkeleton.style.opacity = '0';
             this._loadingSkeleton.style.transition = 'opacity 0.3s ease-out';
-            setTimeout(() => {
+            this._schedule(() => {
                 if (this._loadingSkeleton) {
                     this._loadingSkeleton.remove();
                     this._loadingSkeleton = null;
@@ -105,13 +133,14 @@ class SwarmVisualization {
             }, 300);
         }
     }
-    
+
     createNodes() {
-        const grid = document.getElementById('swarm-grid');
+        const grid = this.container;
         if (!grid) return;
-        
-        grid.innerHTML = '';
-        
+
+        grid.querySelectorAll('.browser-node').forEach(n => n.remove());
+        this.nodes = [];
+
         this.positions.forEach((pos, idx) => {
             const node = document.createElement('div');
             node.className = 'browser-node';
@@ -119,30 +148,31 @@ class SwarmVisualization {
             node.setAttribute('role', 'button');
             node.setAttribute('tabindex', '0');
             node.setAttribute('aria-label', idx === 0 ? 'Orchestrator node' : 'Browser node ' + (idx + 1));
-            
+
             if (idx === 0) {
                 node.classList.add('central');
             }
-            
+
             const icons = ['🌐', '📱', '💻', '🖥️', '📊', '🛒', '📧', '💼', '🔍', '📰'];
             const icon = idx === 0 ? '🧠' : icons[idx % icons.length];
-            
+
             node.innerHTML = '<div class="node-icon">' + icon + '</div><div class="node-id">#' + String(idx + 1).padStart(2, '0') + '</div><div class="node-viewport" role="tooltip" aria-hidden="true"><div class="node-viewport-header"><span class="viewport-dot"></span><span class="viewport-dot"></span><span class="viewport-dot"></span></div><div class="node-viewport-content">' + (idx === 0 ? 'Orchestrator<br>Coordinating swarm...' : 'Browser ' + (idx + 1) + '<br>Ready for tasks') + '</div></div>';
-            
+
             node.style.left = pos.x + '%';
             node.style.top = pos.y + '%';
             node.style.transform = 'translate(-50%, -50%)';
-            
+
             grid.appendChild(node);
             this.nodes.push(node);
         });
-        
-        this.centerNode = this.nodes[0];
+
+        this.centerNode = this.nodes[0] || null;
     }
-    
+
     createConnectionsSVG() {
         const svg = this.connectionsEl;
         svg.innerHTML = '';
+        this.connections = [];
         svg.setAttribute('viewBox', '0 0 100 100');
         svg.setAttribute('preserveAspectRatio', 'none');
         
@@ -188,19 +218,17 @@ class SwarmVisualization {
     bootSequence() {
         this.hideLoadingSkeleton();
         const bootOrder = this.getBootOrder();
-        
+
         bootOrder.forEach((nodeIdx, i) => {
-            setTimeout(() => {
-                if (this.isDestroyed) return;
-                
+            this._schedule(() => {
                 const node = this.nodes[nodeIdx];
                 if (node) {
                     node.classList.add('booted');
-                    
+
                     if (window.soundEngine) {
                         window.soundEngine.boot(nodeIdx === 0);
                     }
-                    
+
                     if (window.particleSystem) {
                         const rect = node.getBoundingClientRect();
                         window.particleSystem.emit(rect.left + rect.width / 2, rect.top + rect.height / 2, 5, nodeIdx === 0 ? 'magenta' : 'cyan');
@@ -208,18 +236,17 @@ class SwarmVisualization {
                 }
             }, i * 80);
         });
-        
-        setTimeout(() => {
-            if (this.isDestroyed) return;
+
+        this._schedule(() => {
             this.isBooted = true;
             this.startSynchronizedPulse();
-            
+
             if (window.soundEngine) {
                 window.soundEngine.ready();
             }
         }, bootOrder.length * 80 + 500);
     }
-    
+
     getBootOrder() {
         const order = [0];
         for (let i = 1; i <= 6; i++) order.push(i);
@@ -227,112 +254,104 @@ class SwarmVisualization {
         for (let i = 19; i < this.nodeCount; i++) order.push(i);
         return order;
     }
-    
+
     startSynchronizedPulse() {
+        if (this.isDestroyed || this._pulseAnimationId !== null) return;
+        if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
         let phase = 0;
         let lastTime = performance.now();
         const self = this;
-        
+
         const pulse = function(currentTime) {
             if (!self.isBooted || self.isDestroyed) {
                 self._pulseAnimationId = null;
                 return;
             }
-            
-            const dt = (currentTime - lastTime) / 1000;
+
+            const rawDt = (currentTime - lastTime) / 1000;
             lastTime = currentTime;
+            const dt = Number.isFinite(rawDt) ? Math.max(0, Math.min(rawDt, 0.1)) : 0;
             phase += dt * 1.5;
-            
+
             self.nodes.forEach(function(node, nodeIdx) {
-                if (!node.classList.contains('active') && 
+                if (!node.classList.contains('active') &&
                     !node.classList.contains('processing') &&
                     !node.classList.contains('error')) {
-                    
+
                     const pos = self.positions[nodeIdx];
+                    if (!pos) return;
                     const distFromCenter = Math.sqrt(Math.pow(pos.x - 50, 2) + Math.pow(pos.y - 50, 2));
                     const waveDelay = distFromCenter * 0.02;
                     const localPhase = phase - waveDelay;
                     const intensity = 0.5 + Math.sin(localPhase) * 0.5;
-                    
+
                     node.style.boxShadow = '0 0 ' + (10 + intensity * 20) + 'px rgba(0, 245, 212, ' + (0.1 + intensity * 0.2) + ')';
                 }
             });
-            
+
             self._pulseAnimationId = requestAnimationFrame(pulse);
         };
-        
+
         this._pulseAnimationId = requestAnimationFrame(pulse);
     }
-    
+
     bindEvents() {
         window.addEventListener('resize', this._boundResize);
-        
-        this.container.addEventListener('click', (e) => {
-            const node = e.target.closest('.browser-node');
-            if (node) {
-                this.activateNode(parseInt(node.dataset.index));
-            }
-        });
-        
-        this.container.addEventListener('keydown', (e) => {
-            const node = e.target.closest('.browser-node');
-            if (node && (e.key === 'Enter' || e.key === ' ')) {
-                e.preventDefault();
-                this.activateNode(parseInt(node.dataset.index));
-            }
-        });
+        this.container.addEventListener('click', this._boundClick);
+        this.container.addEventListener('keydown', this._boundKeydown);
     }
-    
+
     activateNode(nodeIdx) {
         this.nodes.forEach(node => node.classList.remove('active'));
         this.connections.forEach(conn => conn.classList.remove('active'));
-        
+
         const node = this.nodes[nodeIdx];
         if (node) {
             node.classList.add('active');
-            
+
             if (window.soundEngine) {
                 window.soundEngine.click();
             }
-            
+
             this.connections.forEach(conn => {
-                if (parseInt(conn.dataset.from) === nodeIdx || parseInt(conn.dataset.to) === nodeIdx) {
+                if (parseInt(conn.dataset.from, 10) === nodeIdx || parseInt(conn.dataset.to, 10) === nodeIdx) {
                     conn.classList.add('active');
                 }
             });
-            
+
             if (window.particleSystem) {
                 const rect = node.getBoundingClientRect();
                 window.particleSystem.emit(rect.left + rect.width / 2, rect.top + rect.height / 2, 15, 'cyan');
             }
         }
     }
-    
+
     simulateProcessing(nodeIndices, duration) {
         duration = duration || 2000;
+        if (!Array.isArray(nodeIndices)) return;
         nodeIndices.forEach(nodeIdx => {
             const node = this.nodes[nodeIdx];
             if (node) {
                 node.classList.add('processing');
-                setTimeout(() => { node.classList.remove('processing'); }, duration);
+                this._schedule(() => { node.classList.remove('processing'); }, duration);
             }
         });
     }
-    
+
     simulateError(nodeIdx, healTime) {
         healTime = healTime || 1500;
         const node = this.nodes[nodeIdx];
         if (!node) return;
-        
+
         node.classList.add('error');
-        
-        setTimeout(() => {
+
+        this._schedule(() => {
             node.classList.remove('error');
             node.classList.add('healing');
-            
-            setTimeout(() => {
+
+            this._schedule(() => {
                 node.classList.remove('healing');
-                
+
                 if (window.particleSystem) {
                     const rect = node.getBoundingClientRect();
                     window.particleSystem.emit(rect.left + rect.width / 2, rect.top + rect.height / 2, 10, 'amber');
@@ -340,56 +359,70 @@ class SwarmVisualization {
             }, healTime);
         }, 500);
     }
-    
+
     flashAll(callback) {
         const self = this;
         const colors = ['cyan', 'magenta', 'violet', 'amber'];
-        
+
         this.nodes.forEach(function(node, i) {
-            setTimeout(function() {
+            self._schedule(function() {
                 node.classList.add('active', 'rainbow');
-                
+
                 if (window.soundEngine) {
                     window.soundEngine.click();
                 }
-                
+
                 if (window.particleSystem) {
                     const rect = node.getBoundingClientRect();
                     window.particleSystem.emit(rect.left + rect.width / 2, rect.top + rect.height / 2, 20, colors[i % 4]);
                 }
-                
-                setTimeout(function() { node.classList.remove('rainbow'); }, 2000);
+
+                self._schedule(function() { node.classList.remove('rainbow'); }, 2000);
             }, i * 50);
         });
-        
-        if (callback) {
-            setTimeout(callback, self.nodes.length * 50 + 500);
+
+        if (typeof callback === 'function') {
+            this._schedule(callback, self.nodes.length * 50 + 500);
         }
     }
-    
+
     distributeTasks(taskCount) {
+        const count = Number.isFinite(taskCount) ? Math.floor(taskCount) : 0;
         const availableNodes = this.nodes.slice(1);
-        const tasksPerNode = Math.ceil(taskCount / availableNodes.length);
-        
+        if (count <= 0 || availableNodes.length === 0) return [];
+        const tasksPerNode = Math.ceil(count / availableNodes.length);
+
         return availableNodes.map(function(node, nodeIdx) {
             return {
                 nodeIndex: nodeIdx + 1,
-                tasks: Math.min(tasksPerNode, taskCount - nodeIdx * tasksPerNode)
+                tasks: Math.min(tasksPerNode, count - nodeIdx * tasksPerNode)
             };
         }).filter(function(n) { return n.tasks > 0; });
     }
-    
+
     destroy() {
         this.isDestroyed = true;
         this.isBooted = false;
-        
-        if (this._pulseAnimationId) {
+
+        if (this._pulseAnimationId !== null) {
             cancelAnimationFrame(this._pulseAnimationId);
             this._pulseAnimationId = null;
         }
-        
+
+        this._timers.forEach(id => clearTimeout(id));
+        this._timers.clear();
+
+        if (this._loadingSkeleton) {
+            this._loadingSkeleton.remove();
+            this._loadingSkeleton = null;
+        }
+
         window.removeEventListener('resize', this._boundResize);
-        
+        if (this.container) {
+            this.container.removeEventListener('click', this._boundClick);
+            this.container.removeEventListener('keydown', this._boundKeydown);
+        }
+
         this.nodes = [];
         this.connections = [];
     }

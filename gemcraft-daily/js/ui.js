@@ -7,6 +7,17 @@ import { saveResult, getStreak, getStats, shareText, hasPlayedToday, getTodayRes
 import { puzzleNumber } from './rng.js';
 
 let onStartGame = null, onBackToMenu = null;
+let canvasTapBound = false;
+let modalCloseTimer = null;
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 
 export function initUI(callbacks) {
   onStartGame = callbacks.onStartGame;
@@ -25,7 +36,10 @@ export function initUI(callbacks) {
   document.getElementById('btn-remove').onclick = removeSelectedTower;
 
   const canvas = document.getElementById('game-canvas');
-  canvas.addEventListener(IS_TOUCH ? 'touchstart' : 'mousedown', onCanvasTap, { passive: false });
+  if (canvas && !canvasTapBound) {
+    canvas.addEventListener(IS_TOUCH ? 'touchstart' : 'mousedown', onCanvasTap, { passive: false });
+    canvasTapBound = true;
+  }
 
   updateMenuScreen();
 }
@@ -132,8 +146,11 @@ function onInventoryTap(idx) {
 function onCanvasTap(e) {
   e.preventDefault();
   const rect = e.target.getBoundingClientRect();
-  const cx = (e.touches ? e.touches[0].clientX : e.clientX) - rect.left;
-  const cy = (e.touches ? e.touches[0].clientY : e.clientY) - rect.top;
+  const touch = e.touches && e.touches.length > 0 ? e.touches[0] : null;
+  if (e.touches && !touch) return;
+  const cx = (touch ? touch.clientX : e.clientX) - rect.left;
+  const cy = (touch ? touch.clientY : e.clientY) - rect.top;
+  if (!Number.isFinite(cx) || !Number.isFinite(cy)) return;
   const { x: gx, y: gy } = screenToGrid(cx, cy);
 
   const slotIdx = findSlotAt(gx, gy);
@@ -189,13 +206,15 @@ function showTowerPanel(slotIdx) {
     document.getElementById('btn-remove').style.display = 'none';
   } else {
     const sp = gemSpecial(tw.gem);
-    const typeName = GEM_TYPES[tw.gem.primaryType].name;
-    info.innerHTML = `<b style="color:${gemColor(tw.gem)}">${typeName}</b> Grade ${tw.gem.grade}<br>` +
+    const typeName = escapeHtml(GEM_TYPES[tw.gem.primaryType]?.name ?? 'Gem');
+    const safeColor = escapeHtml(gemColor(tw.gem));
+    const safeAbility = escapeHtml(sp.ability);
+    info.innerHTML = `<b style="color:${safeColor}">${typeName}</b> Grade ${escapeHtml(tw.gem.grade)}<br>` +
       `<span class="gem-stat">⚔ ${Math.floor(gemDamage(tw.gem))}</span> dmg · ` +
       `<span class="gem-stat">◎ ${gemRange(tw.gem).toFixed(1)}</span> range · ` +
       `<span class="gem-stat">⚡ ${gemFireRate(tw.gem).toFixed(2)}/s</span><br>` +
-      `✦ ${sp.ability} (${sp.power.toFixed(2)})` +
-      (tw.gem.types.size === 1 ? ' <span style="color:var(--citrine)">Pure</span>' : ` <span style="color:var(--text-dim)">${tw.gem.types.size}-type</span>`);
+      `✦ ${safeAbility} (${sp.power.toFixed(2)})` +
+      (tw.gem.types.size === 1 ? ' <span style="color:var(--citrine)">Pure</span>' : ` <span style="color:var(--text-dim)">${escapeHtml(tw.gem.types.size)}-type</span>`);
     document.getElementById('btn-upgrade').style.display = '';
     document.getElementById('btn-remove').style.display = '';
     document.getElementById('btn-upgrade').disabled = state.gemInventory.length === 0;
@@ -272,29 +291,41 @@ function togglePause() {
   haptic(HAPTIC.place);
 }
 
-export function showResults() {
-  const r = getResult();
-  const saved = saveResult(r);
-  syncToPod(saved);
+function renderResultsView(r) {
   showScreen('screen-results');
+  const safeScore = Number.isFinite(Number(r.score)) ? Number(r.score) : 0;
   document.getElementById('results-title').textContent = r.victory ? '✨ Victory' : '💀 Defeat';
-  const scoreGems = r.victory ? Math.min(5, Math.max(1, Math.floor(r.score / 600))) : Math.min(2, Math.floor(r.score / 500));
+  const scoreGems = r.victory
+    ? Math.min(5, Math.max(1, Math.floor(Math.max(0, safeScore) / 600)))
+    : Math.max(0, Math.min(2, Math.floor(Math.max(0, safeScore) / 500)));
   let html = `<div class="gem-bar">${Array.from({length:5},(_,i)=>`<div class="gem-pip ${i<scoreGems?'filled':''}" style="animation-delay:${i*89}ms"></div>`).join('')}</div>`;
-  html += row('Score', r.score, 'gold');
-  html += row('Waves', `${r.wavesCleared}/${r.totalWaves}`);
-  html += row('Mana Left', r.manaLeft, 'mana-color');
-  html += row('Kills', r.kills);
-  html += row('Leaks', r.leaks, r.leaks === 0 ? '' : 'danger');
-  html += row('Gems Forged', r.gemsForged);
+  html += row('Score', safeScore, 'gold');
+  html += row('Waves', `${r.wavesCleared ?? 0}/${r.totalWaves ?? 0}`);
+  html += row('Mana Left', r.manaLeft ?? 0, 'mana-color');
+  html += row('Kills', r.kills ?? 0);
+  html += row('Leaks', r.leaks ?? 0, r.leaks === 0 ? '' : 'danger');
+  html += row('Gems Forged', r.gemsForged ?? 0);
   html += row('Time', formatTime(r.time));
   document.getElementById('results-body').innerHTML = html;
 }
 
+export function showResults(existingResult = null) {
+  if (existingResult) {
+    renderResultsView(existingResult);
+    return;
+  }
+  const r = getResult();
+  const saved = saveResult(r);
+  syncToPod(saved);
+  renderResultsView(saved);
+}
+
 function row(label, value, cls = '') {
-  return `<div class="result-row"><span class="result-label">${label}</span><span class="result-value ${cls}">${value}</span></div>`;
+  return `<div class="result-row"><span class="result-label">${escapeHtml(label)}</span><span class="result-value ${escapeHtml(cls)}">${escapeHtml(value)}</span></div>`;
 }
 
 function formatTime(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return '0:00';
   const s = Math.floor(ms / 1000);
   return `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`;
 }
@@ -314,8 +345,7 @@ function showTodayResult() {
   const r = getTodayResult();
   if (!r) return;
   Object.assign(state, { phase: PHASE.RESULTS });
-  showResults();
-  showScreen('screen-results');
+  renderResultsView(r);
 }
 
 function showStats() {
@@ -348,22 +378,33 @@ function showHowTo() {
 </ul>
 <h3 style="margin-top:1rem">Gem Abilities</h3>
 <ul>
-${GEM_TYPES.map(g=>`<li><span class="howto-gem" style="background:${g.color}"></span> <b>${g.name}</b> — ${g.desc}</li>`).join('')}
+${GEM_TYPES.map(g=>`<li><span class="howto-gem" style="background:${escapeHtml(g.color)}"></span> <b>${escapeHtml(g.name)}</b> — ${escapeHtml(g.desc)}</li>`).join('')}
 </ul>`);
 }
 
 function statCard(value, label) {
-  return `<div class="stat-card"><div class="stat-value">${value}</div><div class="stat-label">${label}</div></div>`;
+  return `<div class="stat-card"><div class="stat-value">${escapeHtml(value)}</div><div class="stat-label">${escapeHtml(label)}</div></div>`;
 }
 
 function openModal(html) {
+  if (modalCloseTimer !== null) {
+    clearTimeout(modalCloseTimer);
+    modalCloseTimer = null;
+  }
   document.getElementById('modal-content').innerHTML = html;
   document.getElementById('modal-overlay').classList.add('visible');
   document.getElementById('modal-overlay').classList.remove('hidden');
 }
 function closeModal() {
-  document.getElementById('modal-overlay').classList.remove('visible');
-  setTimeout(() => document.getElementById('modal-overlay').classList.add('hidden'), 300);
+  if (modalCloseTimer !== null) {
+    clearTimeout(modalCloseTimer);
+  }
+  const overlay = document.getElementById('modal-overlay');
+  overlay.classList.remove('visible');
+  modalCloseTimer = setTimeout(() => {
+    modalCloseTimer = null;
+    overlay.classList.add('hidden');
+  }, 300);
 }
 
 function showToast(msg) {

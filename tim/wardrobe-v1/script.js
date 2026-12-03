@@ -8,6 +8,24 @@
 (function() {
     'use strict';
 
+    function escapeHtml(value) {
+        return String(value ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function sanitizeUrl(url) {
+        if (typeof url !== 'string') return '';
+        const trimmed = url.trim();
+        if (!trimmed) return '';
+        if (/^(?:https?:|\/|\.{1,2}\/)/i.test(trimmed)) return trimmed;
+        if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed;
+        return '';
+    }
+
     // ═══════════════════════════════════════════════════════════════
     // OUTFIT DATA
     // ═══════════════════════════════════════════════════════════════
@@ -108,6 +126,7 @@
     }
 
     function renderOutfit(outfitKey) {
+        if (!Object.prototype.hasOwnProperty.call(outfitFormulas, outfitKey)) return;
         const outfit = outfitFormulas[outfitKey];
         const itemsContainer = document.getElementById('outfit-items');
         const totalPrice = document.getElementById('outfit-total-price');
@@ -118,7 +137,7 @@
         itemsContainer.innerHTML = '';
 
         // Calculate total
-        const total = outfit.items.reduce((sum, item) => sum + item.price, 0);
+        const total = outfit.items.reduce((sum, item) => sum + (Number.isFinite(item.price) ? item.price : 0), 0);
 
         // Create item cards with staggered animation
         outfit.items.forEach((item, index) => {
@@ -136,16 +155,22 @@
             };
 
             const saleTag = item.sale ? '<span class="outfit-item-sale">Sale</span>' : '';
+            const safeImage = escapeHtml(sanitizeUrl(item.image));
+            const safeName = escapeHtml(item.name);
+            const safePrice = Number.isFinite(item.price) ? item.price : 0;
+            const catIcon = Object.prototype.hasOwnProperty.call(categoryLabels, item.category)
+                ? categoryLabels[item.category]
+                : '👕';
 
             itemEl.innerHTML = `
                 <div class="outfit-item-image-wrap">
-                    <img src="${item.image}" alt="${item.name}" class="outfit-item-image" loading="lazy">
-                    <span class="outfit-item-category">${categoryLabels[item.category] || '👕'}</span>
+                    <img src="${safeImage}" alt="${safeName}" class="outfit-item-image" loading="lazy">
+                    <span class="outfit-item-category">${catIcon}</span>
                     ${saleTag}
                 </div>
                 <div class="outfit-item-details">
-                    <div class="outfit-item-name">${item.name}</div>
-                    <div class="outfit-item-price">${item.sale ? '<span class="sale-price">' : ''}$${item.price}${item.sale ? '</span>' : ''}</div>
+                    <div class="outfit-item-name">${safeName}</div>
+                    <div class="outfit-item-price">${item.sale ? '<span class="sale-price">' : ''}$${safePrice}${item.sale ? '</span>' : ''}</div>
                 </div>
             `;
 
@@ -174,9 +199,17 @@
 
     function animateNumber(element, target) {
         const prefix = '$';
-        const current = parseInt(element.textContent.replace(/[^0-9]/g, '')) || 0;
-        const diff = target - current;
-        const duration = 610; // Fibonacci
+        const safeTarget = Number.isFinite(target) ? target : 0;
+        if (element._animRafId) {
+            cancelAnimationFrame(element._animRafId);
+            element._animRafId = null;
+        }
+        const current = parseInt((element.textContent || '').replace(/[^0-9]/g, ''), 10) || 0;
+        if (current === safeTarget || window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) {
+            element.textContent = prefix + safeTarget.toLocaleString();
+            return;
+        }
+        const diff = safeTarget - current;
         const steps = 20;
         const increment = diff / steps;
         let step = 0;
@@ -187,13 +220,14 @@
             element.textContent = prefix + value.toLocaleString();
 
             if (step < steps) {
-                requestAnimationFrame(update);
+                element._animRafId = requestAnimationFrame(update);
             } else {
-                element.textContent = prefix + target.toLocaleString();
+                element.textContent = prefix + safeTarget.toLocaleString();
+                element._animRafId = null;
             }
         }
 
-        requestAnimationFrame(update);
+        element._animRafId = requestAnimationFrame(update);
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -264,6 +298,15 @@
     // ═══════════════════════════════════════════════════════════════
 
     function initScrollReveal() {
+        const headers = document.querySelectorAll('.collection-header');
+        const cards = document.querySelectorAll('.product-card');
+
+        if (typeof IntersectionObserver !== 'function') {
+            headers.forEach(el => el.classList.add('revealed'));
+            cards.forEach(el => el.classList.add('revealed'));
+            return;
+        }
+
         const observerOptions = {
             root: null,
             rootMargin: '0px 0px -10% 0px',
@@ -280,13 +323,13 @@
         }, observerOptions);
 
         // Observe collection headers
-        document.querySelectorAll('.collection-header').forEach(el => {
+        headers.forEach(el => {
             el.classList.add('reveal-on-scroll');
             observer.observe(el);
         });
 
         // Observe product cards with stagger
-        document.querySelectorAll('.product-card').forEach((el, index) => {
+        cards.forEach((el, index) => {
             el.classList.add('reveal-on-scroll');
             el.style.transitionDelay = `${(index % 3) * 89}ms`;
             observer.observe(el);
@@ -459,7 +502,9 @@
 
     function getHeartedItems() {
         try {
-            return JSON.parse(localStorage.getItem(HEARTS_KEY)) || [];
+            const parsed = JSON.parse(localStorage.getItem(HEARTS_KEY));
+            if (!Array.isArray(parsed)) return [];
+            return parsed.filter(item => item && typeof item === 'object' && typeof item.id === 'string' && item.id.length > 0);
         } catch {
             return [];
         }
@@ -573,6 +618,7 @@
     
     // iOS-safe click handler (handles both touch and click)
     function addTouchSafeClick(element, handler) {
+        if (!element) return;
         let touchMoved = false;
         
         element.addEventListener('touchstart', () => {
@@ -698,57 +744,65 @@
         // Calculate total
         let total = 0;
         items.forEach(item => {
-            const priceNum = parseInt(item.price?.replace(/[^0-9]/g, '')) || 0;
+            const priceNum = parseInt(String(item.price || '').replace(/[^0-9]/g, ''), 10) || 0;
             total += priceNum;
         });
 
-        content.innerHTML = items.map(item => `
-            <article class="hearted-item" data-id="${item.id}">
-                <img src="${item.image}" alt="${item.name}" class="hearted-item-image">
+        content.innerHTML = items.map(item => {
+            const safeId = escapeHtml(item.id);
+            const safeImage = escapeHtml(sanitizeUrl(item.image));
+            const safeName = escapeHtml(item.name);
+            const safeBrand = escapeHtml(item.brand);
+            const safePrice = escapeHtml(item.price);
+            return `
+            <article class="hearted-item" data-id="${safeId}">
+                <img src="${safeImage}" alt="${safeName}" class="hearted-item-image">
                 <div class="hearted-item-info">
-                    <span class="hearted-item-brand">${item.brand}</span>
-                    <span class="hearted-item-name">${item.name}</span>
-                    <span class="hearted-item-price">${item.price}</span>
+                    <span class="hearted-item-brand">${safeBrand}</span>
+                    <span class="hearted-item-name">${safeName}</span>
+                    <span class="hearted-item-price">${safePrice}</span>
                 </div>
-                <button class="hearted-item-remove" aria-label="Remove ${item.name} from wishlist">
+                <button class="hearted-item-remove" aria-label="Remove ${safeName} from wishlist">
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
                         <line x1="18" y1="6" x2="6" y2="18"/>
                         <line x1="6" y1="6" x2="18" y2="18"/>
                     </svg>
                 </button>
             </article>
-        `).join('');
+        `;
+        }).join('');
 
         if (totalPrice) totalPrice.textContent = '$' + total.toLocaleString();
 
-        // Add remove handlers
+        // Add remove handlers (guarded against double-click re-add)
         content.querySelectorAll('.hearted-item-remove').forEach(btn => {
             btn.addEventListener('click', () => {
                 const item = btn.closest('.hearted-item');
                 const id = item?.dataset.id;
-                if (id) {
-                    // Animate out
-                    item.style.opacity = '0';
-                    item.style.transform = 'translateX(20px)';
-                    setTimeout(() => {
+                if (!id || item.dataset.removing === '1') return;
+                item.dataset.removing = '1';
+                btn.disabled = true;
+                // Animate out
+                item.style.opacity = '0';
+                item.style.transform = 'translateX(20px)';
+                setTimeout(() => {
+                    if (isHearted(id)) {
                         toggleHeart(id, {});
-                        // Update product card heart button
-                        const cardBtn = document.querySelector(`.product-card .product-heart.hearted`);
-                        // Find the right card by matching ID
-                        document.querySelectorAll('.product-card').forEach(card => {
-                            const brand = card.querySelector('.product-brand')?.textContent || '';
-                            const name = card.querySelector('.product-name')?.textContent || '';
-                            const cardId = `${brand}-${name}`.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-                            if (cardId === id) {
-                                const heartBtn = card.querySelector('.product-heart');
-                                if (heartBtn) {
-                                    heartBtn.classList.remove('hearted');
-                                    heartBtn.setAttribute('aria-pressed', 'false');
-                                }
+                    }
+                    // Find the right card by matching ID
+                    document.querySelectorAll('.product-card').forEach(card => {
+                        const brand = card.querySelector('.product-brand')?.textContent || '';
+                        const name = card.querySelector('.product-name')?.textContent || '';
+                        const cardId = `${brand}-${name}`.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+                        if (cardId === id) {
+                            const heartBtn = card.querySelector('.product-heart');
+                            if (heartBtn) {
+                                heartBtn.classList.remove('hearted');
+                                heartBtn.setAttribute('aria-pressed', 'false');
                             }
-                        });
-                    }, 233);
-                }
+                        }
+                    });
+                }, 233);
             });
         });
     }
@@ -766,9 +820,9 @@
         const bar = progress.querySelector('.scroll-progress-bar');
 
         window.addEventListener('scroll', () => {
-            const scrollTop = window.scrollY;
+            const scrollTop = window.scrollY || 0;
             const docHeight = document.documentElement.scrollHeight - window.innerHeight;
-            const scrollPercent = (scrollTop / docHeight) * 100;
+            const scrollPercent = docHeight > 0 ? Math.max(0, Math.min(100, (scrollTop / docHeight) * 100)) : 0;
             bar.style.width = scrollPercent + '%';
         }, { passive: true });
     }
@@ -783,13 +837,14 @@
         if (!hero || !heroContent) return;
 
         window.addEventListener('scroll', () => {
-            const scrollY = window.scrollY;
+            const scrollY = window.scrollY || 0;
             const heroHeight = hero.offsetHeight;
 
-            if (scrollY < heroHeight) {
+            if (heroHeight > 0 && scrollY >= 0 && scrollY < heroHeight) {
+                const ratio = scrollY / heroHeight;
                 const parallaxY = scrollY * 0.3;
-                const opacity = 1 - (scrollY / heroHeight) * 0.6;
-                const scale = 1 - (scrollY / heroHeight) * 0.05;
+                const opacity = Math.max(0, Math.min(1, 1 - ratio * 0.6));
+                const scale = 1 - ratio * 0.05;
 
                 heroContent.style.transform = `translateY(${parallaxY}px) scale(${scale})`;
                 heroContent.style.opacity = opacity;
@@ -825,6 +880,11 @@
 
     function initPhilosophyReveal() {
         const items = document.querySelectorAll('.philosophy-item');
+
+        if (typeof IntersectionObserver !== 'function') {
+            items.forEach(item => item.classList.add('revealed'));
+            return;
+        }
 
         const observer = new IntersectionObserver((entries) => {
             entries.forEach((entry, index) => {
@@ -880,6 +940,7 @@
     // ═══════════════════════════════════════════════════════════════
 
     function initNavSectionIndicator() {
+        if (typeof IntersectionObserver !== 'function') return;
         const sections = document.querySelectorAll('section[id]');
         const navLinks = document.querySelectorAll('.nav-links a[href^="#"]');
 
@@ -949,13 +1010,14 @@
 
     function initStatCounters() {
         const stats = document.querySelectorAll('.stat-value');
+        if (typeof IntersectionObserver !== 'function') return;
 
         const observer = new IntersectionObserver((entries) => {
             entries.forEach(entry => {
                 if (entry.isIntersecting) {
                     const el = entry.target;
                     const text = el.textContent;
-                    const num = parseInt(text);
+                    const num = parseInt(text, 10);
 
                     if (!isNaN(num)) {
                         animateCounter(el, 0, num, 1200);

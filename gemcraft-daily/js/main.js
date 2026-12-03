@@ -6,7 +6,14 @@ import { initUI, showScreen, buildGemTray, updateHUD, updateMenuScreen, showResu
 import { registerMCPTools } from './llm.js';
 import * as audio from './audio.js';
 
-let lastTime = 0, endHandled = false;
+let lastTime = 0, endHandled = false, endTimer = null;
+
+function clearEndTimer() {
+  if (endTimer !== null) {
+    clearTimeout(endTimer);
+    endTimer = null;
+  }
+}
 
 function boot() {
   const canvas = document.getElementById('game-canvas');
@@ -27,7 +34,9 @@ function boot() {
 }
 
 function startGame() {
+  clearEndTimer();
   endHandled = false;
+  lastTime = 0;
   const puzzle = generatePuzzle();
   initState(puzzle);
   showScreen('screen-game');
@@ -37,14 +46,20 @@ function startGame() {
 }
 
 function backToMenu() {
+  clearEndTimer();
   showScreen('screen-menu');
   updateMenuScreen();
 }
 
 function loop(time) {
   requestAnimationFrame(loop);
-  const dt = Math.min((time - lastTime) / 1000, 0.05);
+  if (lastTime === 0) {
+    lastTime = time;
+    return;
+  }
+  const rawDt = (time - lastTime) / 1000;
   lastTime = time;
+  const dt = Number.isFinite(rawDt) ? Math.max(0, Math.min(rawDt, 0.05)) : 0;
 
   const p = state.phase;
   if (p === PHASE.MENU || p === PHASE.RESULTS) return;
@@ -52,13 +67,15 @@ function loop(time) {
   update(dt);
   render(time / 1000);
 
-  if (state.time % 0.15 < dt) updateHUD();
+  if (dt > 0 && state.time % 0.15 < dt) updateHUD();
 
   if (!endHandled && (p === PHASE.VICTORY || p === PHASE.DEFEAT)) {
     endHandled = true;
     const win = p === PHASE.VICTORY;
     if (win) audio.playVictory(); else audio.playDefeat();
-    setTimeout(() => {
+    clearEndTimer();
+    endTimer = setTimeout(() => {
+      endTimer = null;
       showResults();
       showScreen('screen-results');
     }, win ? 1500 : 1000);

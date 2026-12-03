@@ -94,7 +94,10 @@ export const COLONY_PALETTES = {
  * Get palette for a colony with RNG-derived variations
  */
 export function getPalette(colony, rng) {
-    const base = COLONY_PALETTES[colony] || COLONY_PALETTES.spark;
+    const key = typeof colony === 'string' ? colony.toLowerCase() : '';
+    const base = Object.prototype.hasOwnProperty.call(COLONY_PALETTES, key)
+        ? COLONY_PALETTES[key]
+        : COLONY_PALETTES.spark;
 
     // Generate variations within the colony's hue range
     const hueShift = rng ? rng.range(-10, 10) : 0;
@@ -130,10 +133,20 @@ function generateColors(palette, rng, count) {
 }
 
 /**
- * Parse hex color to RGB
+ * Parse hex color (#RGB or #RRGGBB) to RGB
  */
 export function hexToRgb(hex) {
-    const result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(hex);
+    if (typeof hex !== 'string') return null;
+    const trimmed = hex.trim();
+    const short = /^#?([a-f\d])([a-f\d])([a-f\d])$/i.exec(trimmed);
+    if (short) {
+        return {
+            r: parseInt(short[1] + short[1], 16),
+            g: parseInt(short[2] + short[2], 16),
+            b: parseInt(short[3] + short[3], 16)
+        };
+    }
+    const result = /^#?([a-f\d]{2})([a-f\d]{2})([a-f\d]{2})$/i.exec(trimmed);
     return result ? {
         r: parseInt(result[1], 16),
         g: parseInt(result[2], 16),
@@ -146,8 +159,9 @@ export function hexToRgb(hex) {
  */
 export function withAlpha(hex, alpha) {
     const rgb = hexToRgb(hex);
-    if (!rgb) return hex;
-    return `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${alpha})`;
+    if (!rgb) return typeof hex === 'string' ? hex : 'rgba(0, 0, 0, 0)';
+    const a = Number.isFinite(alpha) ? Math.max(0, Math.min(1, alpha)) : 1;
+    return `rgba(${rgb.r}, ${rgb.g}, ${rgb.b}, ${a})`;
 }
 
 /**

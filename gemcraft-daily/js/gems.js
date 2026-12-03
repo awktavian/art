@@ -5,18 +5,28 @@ import { GEM_TYPES, GEM_GRADE_SIDES, BASE_DAMAGE, DAMAGE_SCALE, BASE_RANGE, RANG
 let _nid = 1;
 export function resetGemIds() { _nid = 1; }
 
+function clampGrade(g) {
+  return Number.isFinite(g) ? Math.max(1, Math.min(8, Math.floor(g))) : 1;
+}
+
 export function createGem(typeId, grade = 1) {
-  return { id: _nid++, grade: Math.min(grade, 8), types: new Map([[typeId, 1.0]]), primaryType: typeId };
+  return { id: _nid++, grade: clampGrade(grade), types: new Map([[typeId, 1.0]]), primaryType: typeId };
 }
 
 export function combineGems(a, b) {
-  const grade = Math.min(Math.max(a.grade, b.grade) + 1, 8);
+  const gA = clampGrade(a.grade), gB = clampGrade(b.grade);
+  const grade = Math.min(Math.max(gA, gB) + 1, 8);
   const types = new Map();
-  const wA = a.grade, wB = b.grade, wT = wA + wB;
+  const wA = gA, wB = gB, wT = wA + wB;
   for (const [t,w] of a.types) types.set(t, (types.get(t)||0) + w*wA/wT);
   for (const [t,w] of b.types) types.set(t, (types.get(t)||0) + w*wB/wT);
-  for (const [t,w] of types) if (w < 0.1) types.delete(t);
-  const sum = [...types.values()].reduce((s,v)=>s+v, 0);
+  for (const [t,w] of types) if (!(w >= 0.1)) types.delete(t);
+  let sum = [...types.values()].reduce((s,v)=>s+v, 0);
+  if (!(sum > 0)) {
+    types.clear();
+    types.set(a.primaryType, 1.0);
+    sum = 1.0;
+  }
   for (const [t,w] of types) types.set(t, w/sum);
   let primaryType = a.primaryType, mx = 0;
   for (const [t,w] of types) if (w > mx) { primaryType = t; mx = w; }
@@ -33,32 +43,36 @@ export function gemRange(gem) { return BASE_RANGE + RANGE_SCALE * (gem.grade - 1
 export function gemFireRate(gem) { return BASE_FIRE_RATE + FIRE_RATE_SCALE * (gem.grade - 1); }
 
 export function gemSpecial(gem) {
-  const type = GEM_TYPES[gem.primaryType];
+  const type = GEM_TYPES[gem.primaryType] || GEM_TYPES[0];
   const sp = SPECIAL[type.ability];
   let power = sp.base + sp.scale * (gem.grade - 1);
   if (gem.types.size === 1) power *= PURE_SPECIAL_BONUS;
   return { ability: type.ability, power, radius: sp.radius, duration: sp.duration, mult: sp.mult };
 }
 
-export function gemCost(grade) { return Math.floor(BASE_GEM_COST * Math.pow(GEM_COST_SCALE, grade - 1)); }
+export function gemCost(grade) { return Math.floor(BASE_GEM_COST * Math.pow(GEM_COST_SCALE, clampGrade(grade) - 1)); }
 
 export function gemColor(gem) {
-  if (gem.types.size === 1) return GEM_TYPES[gem.primaryType].color;
+  if (gem.types.size === 1) return (GEM_TYPES[gem.primaryType] || GEM_TYPES[0]).color;
   let r=0,g=0,b=0;
-  for (const [t,w] of gem.types) { const c=GEM_TYPES[t].rgb; r+=c[0]*w; g+=c[1]*w; b+=c[2]*w; }
+  for (const [t,w] of gem.types) { const c=(GEM_TYPES[t] || GEM_TYPES[0]).rgb; r+=c[0]*w; g+=c[1]*w; b+=c[2]*w; }
   return `rgb(${Math.round(r)},${Math.round(g)},${Math.round(b)})`;
 }
 
 export function gemGlowColor(gem, alpha=0.5) {
-  if (gem.types.size===1) return GEM_TYPES[gem.primaryType].glow+alpha+')';
+  if (gem.types.size===1) return (GEM_TYPES[gem.primaryType] || GEM_TYPES[0]).glow+alpha+')';
   let r=0,g=0,b=0;
-  for (const [t,w] of gem.types) { const c=GEM_TYPES[t].rgb; r+=c[0]*w; g+=c[1]*w; b+=c[2]*w; }
+  for (const [t,w] of gem.types) { const c=(GEM_TYPES[t] || GEM_TYPES[0]).rgb; r+=c[0]*w; g+=c[1]*w; b+=c[2]*w; }
   return `rgba(${Math.round(r)},${Math.round(g)},${Math.round(b)},${alpha})`;
 }
 
-export function gemSides(gem) { return GEM_GRADE_SIDES[Math.min(gem.grade-1, GEM_GRADE_SIDES.length-1)]; }
+export function gemSides(gem) {
+  const idx = Math.max(0, Math.min(clampGrade(gem?.grade) - 1, GEM_GRADE_SIDES.length - 1));
+  return GEM_GRADE_SIDES[idx];
+}
 
 export function drawGemShape(ctx, gem, cx, cy, size) {
+  if (!ctx || !gem || !Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(size) || size <= 0) return;
   const sides=gemSides(gem), color=gemColor(gem), glow=gemGlowColor(gem,0.6), rot=-Math.PI/2;
   ctx.save();
   ctx.shadowColor=glow; ctx.shadowBlur=size*0.8;
@@ -78,8 +92,14 @@ export function drawGemShape(ctx, gem, cx, cy, size) {
 }
 
 function shade(hex, amt) {
-  const cl = v => Math.max(0,Math.min(255,v));
-  if (hex.startsWith('rgb')) { const m=hex.match(/(\d+)/g); return `rgb(${cl(+m[0]+amt)},${cl(+m[1]+amt)},${cl(+m[2]+amt)})`; }
+  if (typeof hex !== 'string') return 'rgb(0,0,0)';
+  const cl = v => Math.max(0,Math.min(255,Math.round(v)));
+  if (hex.startsWith('rgb')) {
+    const m=hex.match(/(\d+)/g);
+    if (!m || m.length < 3) return 'rgb(0,0,0)';
+    return `rgb(${cl(+m[0]+amt)},${cl(+m[1]+amt)},${cl(+m[2]+amt)})`;
+  }
   const n=parseInt(hex.slice(1),16);
+  if (!Number.isFinite(n)) return 'rgb(0,0,0)';
   return `rgb(${cl(((n>>16)&255)+amt)},${cl(((n>>8)&255)+amt)},${cl((n&255)+amt)})`;
 }

@@ -6,8 +6,34 @@
  * Uses requestAnimationFrame for 60fps performance.
  */
 
+function escapeAttr(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 class ArtWatch {
   constructor(container, options = {}) {
+    const tz = options && typeof options.timezone === 'number' && Number.isFinite(options.timezone)
+      ? options.timezone
+      : null;
+
+    this.options = {
+      smooth: true,           // Smooth sweeping seconds vs ticking
+      timezone: null,         // Optional timezone offset (hours)
+      speedMultiplier: 1,     // For demo/testing
+      onUpdate: null,         // Callback on each update
+      ...options,
+      timezone: tz
+    };
+
+    this.running = false;
+    this.rafId = null;
+    this.lastSecond = -1;
+
     this.container = typeof container === 'string'
       ? document.querySelector(container)
       : container;
@@ -17,21 +43,10 @@ class ArtWatch {
       return;
     }
 
-    this.options = {
-      smooth: true,           // Smooth sweeping seconds vs ticking
-      timezone: null,         // Optional timezone offset (hours)
-      speedMultiplier: 1,     // For demo/testing
-      onUpdate: null,         // Callback on each update
-      ...options
-    };
-
     this.hourHand = this.container.querySelector('.hour-hand');
     this.minuteHand = this.container.querySelector('.minute-hand');
     this.secondHand = this.container.querySelector('.second-hand');
     this.digitalDisplay = this.container.querySelector('.digital-time');
-
-    this.running = false;
-    this.lastSecond = -1;
 
     this.init();
   }
@@ -47,7 +62,7 @@ class ArtWatch {
   getTime() {
     const now = new Date();
 
-    if (this.options.timezone !== null) {
+    if (typeof this.options.timezone === 'number' && Number.isFinite(this.options.timezone)) {
       const utc = now.getTime() + (now.getTimezoneOffset() * 60000);
       return new Date(utc + (3600000 * this.options.timezone));
     }
@@ -56,10 +71,11 @@ class ArtWatch {
   }
 
   calculateAngles(time) {
-    const hours = time.getHours() % 12;
-    const minutes = time.getMinutes();
-    const seconds = time.getSeconds();
-    const ms = time.getMilliseconds();
+    const valid = time instanceof Date && Number.isFinite(time.getTime()) ? time : new Date();
+    const hours = valid.getHours() % 12;
+    const minutes = valid.getMinutes();
+    const seconds = valid.getSeconds();
+    const ms = valid.getMilliseconds();
 
     // Calculate precise angles
     let secondAngle, minuteAngle, hourAngle;
@@ -80,7 +96,10 @@ class ArtWatch {
   }
 
   update() {
-    if (!this.running) return;
+    if (!this.running) {
+      this.rafId = null;
+      return;
+    }
 
     const time = this.getTime();
     const angles = this.calculateAngles(time);
@@ -110,22 +129,28 @@ class ArtWatch {
       this.lastSecond = angles.seconds;
     }
 
-    requestAnimationFrame(() => this.update());
+    this.rafId = requestAnimationFrame(() => this.update());
   }
 
   start() {
+    if (!this.container || this.running) return;
     this.running = true;
     this.update();
   }
 
   stop() {
     this.running = false;
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
   }
 
   setSmooth(smooth) {
-    this.options.smooth = smooth;
-    this.container.classList.toggle('smooth-seconds', smooth);
-    this.container.classList.toggle('tick-seconds', !smooth);
+    this.options.smooth = !!smooth;
+    if (!this.container) return;
+    this.container.classList.toggle('smooth-seconds', this.options.smooth);
+    this.container.classList.toggle('tick-seconds', !this.options.smooth);
   }
 }
 
@@ -141,9 +166,11 @@ function initAllWatches(options = {}) {
  * Generate hour indices HTML
  */
 function generateIndices(count = 12, className = 'index') {
+  const n = Number.isFinite(count) ? Math.max(0, Math.min(1000, Math.floor(count))) : 0;
+  const safeClass = escapeAttr(className);
   let html = '<div class="indices">';
-  for (let i = 0; i < count; i++) {
-    html += `<div class="${className}"></div>`;
+  for (let i = 0; i < n; i++) {
+    html += `<div class="${safeClass}"></div>`;
   }
   html += '</div>';
   return html;
@@ -153,10 +180,11 @@ function generateIndices(count = 12, className = 'index') {
  * Generate minute markers HTML
  */
 function generateMinuteMarkers(className = 'minute-marker') {
+  const safeClass = escapeAttr(className);
   let html = '<div class="minute-markers">';
   for (let i = 0; i < 60; i++) {
     const isHour = i % 5 === 0;
-    html += `<div class="${className}${isHour ? ' hour-marker' : ''}" style="transform: rotate(${i * 6}deg)"></div>`;
+    html += `<div class="${safeClass}${isHour ? ' hour-marker' : ''}" style="transform: rotate(${i * 6}deg)"></div>`;
   }
   html += '</div>';
   return html;
@@ -166,6 +194,7 @@ function generateMinuteMarkers(className = 'minute-marker') {
  * Format time for accessibility
  */
 function formatTimeForSR(date) {
+  if (!(date instanceof Date) || !Number.isFinite(date.getTime())) return '';
   const hours = date.getHours();
   const minutes = date.getMinutes();
   const period = hours >= 12 ? 'PM' : 'AM';
@@ -175,5 +204,5 @@ function formatTimeForSR(date) {
 
 // Export for modules
 if (typeof module !== 'undefined' && module.exports) {
-  module.exports = { ArtWatch, initAllWatches, generateIndices, generateMinuteMarkers };
+  module.exports = { ArtWatch, initAllWatches, generateIndices, generateMinuteMarkers, formatTimeForSR };
 }
