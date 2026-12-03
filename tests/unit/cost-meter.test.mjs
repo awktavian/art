@@ -89,9 +89,103 @@ test("a usage block on a non-response.done frame is ignored", () => {
 
 test("malformed frames are inert rather than charged a default", () => {
   const m = new CostMeter(PRICES);
-  for (const frame of [null, undefined, {}, { type: "response.done" }, { type: "response.done", response: {} }]) {
+  for (const frame of [
+    null,
+    undefined,
+    {},
+    { type: "response.done" },
+    { type: "response.done", response: {} },
+    doneWith({}),
+    doneWith("not-an-object"),
+    doneWith([]),
+    doneWith(123),
+    doneWith(true),
+  ]) {
     assert.equal(m.record(frame), false);
   }
   assert.equal(m.cents, 0);
   assert.equal(m.metered, false);
+  assert.equal(m.responses, 0);
+});
+
+test("audio-only modality splits never double-count the aggregate as text", () => {
+  const m = new CostMeter(PRICES);
+  // Pure audio turn: input_tokens == audio_tokens, text_tokens omitted.
+  assert.equal(
+    m.record(
+      doneWith({
+        input_tokens: 500_000,
+        output_tokens: 200_000,
+        input_token_details: { audio_tokens: 500_000 },
+        output_token_details: { audio_tokens: 200_000 },
+      }),
+    ),
+    true,
+  );
+  // 0.5M * $32 + 0.2M * $64 = $16 + $12.80 = $28.80 = 2880¢ (old bug billed 3560¢).
+  assert.equal(Math.round(m.cents * 100) / 100, 2880);
+  assert.deepEqual(m.tokens, { textIn: 0, audioIn: 500_000, textOut: 0, audioOut: 200_000 });
+
+  // Mixed turn with text_tokens omitted: residual aggregate = 1_500_000 - 500_000 = 1_000_000 text.
+  const m2 = new CostMeter(PRICES);
+  assert.equal(
+    m2.record(
+      doneWith({
+        input_tokens: 1_500_000,
+        output_tokens: 0,
+        input_token_details: { audio_tokens: 500_000 },
+      }),
+    ),
+    true,
+  );
+  assert.deepEqual(m2.tokens, { textIn: 1_000_000, audioIn: 500_000, textOut: 0, audioOut: 0 });
+  assert.equal(Math.round(m2.cents * 100) / 100, 2000); // $4 + $16
+});
+
+test("negative token counts are rejected and cannot reduce metered cost", () => {
+  const m = new CostMeter(PRICES);
+  m.record(doneWith({ input_tokens: 1_000_000, output_tokens: 0 }));
+  assert.equal(Math.round(m.cents), 400);
+
+  // All-negative usage is ignored outright.
+  assert.equal(
+    m.record(
+      doneWith({
+        input_tokens: -1_000_000,
+        output_tokens: -1_000_000,
+        input_token_details: { text_tokens: -500_000, audio_tokens: -500_000 },
+      }),
+    ),
+    false,
+  );
+  assert.equal(Math.round(m.cents), 400);
+  assert.equal(m.responses, 1);
+
+  // Negative audio_tokens alongside valid text_tokens cannot subtract from cost.
+  assert.equal(
+    m.record(
+      doneWith({
+        input_token_details: { text_tokens: 1_000_000, audio_tokens: -500_000 },
+        output_token_details: { text_tokens: 0, audio_tokens: 0 },
+      }),
+    ),
+    true,
+  );
+  assert.equal(Math.round(m.cents), 800);
+  assert.equal(m.tokens.audioIn, 0);
+});
+
+test("CostMeter rejects missing, negative, or non-finite prices at construction", () => {
+  for (const bad of [
+    undefined,
+    null,
+    [],
+    { textIn: 4, textOut: 24, audioIn: 32 },
+    { textIn: -1, textOut: 24, audioIn: 32, audioOut: 64 },
+    { textIn: Number.NaN, textOut: 24, audioIn: 32, audioOut: 64 },
+    { textIn: Number.POSITIVE_INFINITY, textOut: 24, audioIn: 32, audioOut: 64 },
+    { textIn: "4", textOut: 24, audioIn: 32, audioOut: 64 },
+  ]) {
+    assert.throws(() => new CostMeter(bad), TypeError);
+  }
 });

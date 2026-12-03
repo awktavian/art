@@ -303,3 +303,12 @@ test("proxy contract parity: server.js still requires both params", () => {
   assert.match(server, /searchParams\.get\('project'\)/, "server.js no longer reads the project param");
   assert.match(server, /searchParams\.get\('colony'\)/, "server.js no longer reads the colony param");
 });
+
+test("getColony and buildVoiceConfig reject non-strings and Object.prototype keys", () => {
+  const { getColony, buildVoiceConfig } = voiceLib;
+  for (const bad of [null, undefined, 42, {}, "toString", "constructor", "__proto__", "valueOf"]) {
+    assert.equal(getColony(bad), null, `getColony(${String(bad)}) must return null`);
+    assert.equal(buildVoiceConfig(bad), null, `buildVoiceConfig(${String(bad)}) must return null`);
+  }
+  assert.equal(getColony("FORGE").colony, "Forge");
+});
