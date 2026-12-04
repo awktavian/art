@@ -40,7 +40,6 @@ test("Wave-2 hardened Python scripts pass native pytest suite", () => {
       "-m",
       "pytest",
       "-q",
-      "--basetemp=/tmp/art6-node-pytest",
       join(REPO, "tests/test_art6_python_hardening.py"),
     ],
     { cwd: REPO, encoding: "utf8" },
