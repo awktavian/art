@@ -79,7 +79,18 @@ test("directory is keyboard-operable and exposes named controls", async ({ page 
 test("representative interactive routes load without local runtime failures", async ({ page }) => {
   const assertRuntimeClean = monitorRuntime(page);
   for (const path of ["/art/gen/", "/art/figma/", "/art/weather/", "/art/weekend-metamorphosis/"]) {
-    const response = await page.goto(path, { waitUntil: "load" });
+    // Weather initializes the globe after geolocation, outside document load.
+    // Wait for its image bodies before navigating away from the page.
+    const globeTextures = path === "/art/weather/"
+      ? ["earth-night.jpg", "earth-blue-marble.jpg", "earth-topology.png", "earth-clouds.png"]
+        .map((name) => page.waitForEvent("requestfinished", {
+          predicate: (request) => request.url() === SITE_ORIGIN + path + "assets/globe/" + name,
+        }))
+      : [];
+    const [response] = await Promise.all([
+      page.goto(path, { waitUntil: "load" }),
+      ...globeTextures,
+    ]);
     expect(response?.status(), path).toBe(200);
     await expect(page.locator("body"), path).toBeVisible();
   }
