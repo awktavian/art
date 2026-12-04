@@ -5,9 +5,14 @@ The canonical deployment is a GitHub Pages **project site** at
 the portfolio and points at `https://awktavian.github.io/`, which is a different
 site.
 
-Run the same gate as CI before committing:
+Run the same gate as CI before committing. The Node unit runner invokes
+Python for the offline script checks:
 
 ```bash
+art_test_venv="${XDG_CACHE_HOME:-$HOME/.cache}/art-tests"
+python3.12 -m venv "$art_test_venv"
+. "$art_test_venv/bin/activate"
+python3 -m pip install -r .github/requirements-unit.txt
 npm test
 ```
 
