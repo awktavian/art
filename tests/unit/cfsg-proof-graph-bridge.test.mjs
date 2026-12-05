@@ -1269,6 +1269,59 @@ test("row-level evidence gates refuse PROBE_FAILED/ABSENT, malformed axioms, and
   assert.deepEqual(depNode.axiomsUsed, ["CFSG.customAx", "propext"]);
 });
 
+test("row path gate: a non-stable source path is refused by name, never thrown", () => {
+  // Measured on origin/main before this test existed: `buildCertificateGraph`
+  // only refused a missing/blank `path` and let `planNodeIds` throw on a
+  // string that is not a stable project-relative file. One census row with
+  // `path: "/abs/B.lean"` (or `"../escape.lean"`, `"."`, `"A/../../B.lean"`)
+  // crashed the whole mount — the opposite of every other row gate in this
+  // bridge, which refuses by name and mounts the survivors. `planNodeIds` keeps
+  // its own throw contract when called directly (pinned above); through the
+  // census these shapes arrive as data and must be refused instead.
+  const pathRefusals = (badPath) => {
+    const mutated = structuredClone(CENSUS);
+    mutated.exec_leg.sample.push({
+      axioms: [],
+      blob: null,
+      decl: "CFSG.Synthetic.BadPath",
+      path: badPath,
+      rc: 0,
+      verdict: "AXIOM_FREE",
+      wall_s: 0.1,
+    });
+    return buildCertificateGraph(mutated, { ledger: LEDGER });
+  };
+
+  for (const badPath of ["", "   ", "/abs/B.lean", "../escape.lean", ".", "A/../../B.lean", null, undefined, 42]) {
+    const { graph, refusals } = pathRefusals(badPath);
+    assert.equal(graph.nodes.length, 11, `path ${JSON.stringify(badPath)} must not crash the mount`);
+    const refusal = refusals.find((r) => r.code === "row_has_no_source_path");
+    assert.ok(refusal, `path ${JSON.stringify(badPath)} must be refused by name, got ${refusals.map((r) => r.code).join(",")}`);
+    assert.equal(refusal.subject, "CFSG.Synthetic.BadPath");
+    assert.equal(graph.certification.rowsRefused, 3, "two probe_rc_nonzero + one path refusal");
+    assert.equal(graph.certification.rowsMounted + graph.certification.rowsRefused, graph.certification.rowsSeen);
+  }
+
+  // The accept side: spellings the hub's own normaliser collapses still mount,
+  // with the normalised file behind them — the refusal must not swallow a
+  // spelling the law accepts.
+  const spellings = structuredClone(CENSUS);
+  spellings.exec_leg.sample.push({
+    axioms: [],
+    blob: null,
+    decl: "CFSG.Synthetic.Spelled",
+    path: "./CFSG\\Synthetic//Bad.lean",
+    rc: 0,
+    verdict: "AXIOM_FREE",
+    wall_s: 0.1,
+  });
+  const spelled = buildCertificateGraph(spellings, { ledger: LEDGER });
+  assert.equal(spelled.graph.nodes.length, 12);
+  const node = spelled.graph.nodes.find((n) => n.fqn === "CFSG.Synthetic.Spelled");
+  assert.equal(node.file, "CFSG/Synthetic/Bad.lean");
+  assert.equal(spelled.refusals.filter((r) => r.code === "row_has_no_source_path").length, 0);
+});
+
 test("ledger hygiene refuses invalid cite paths, self-loops, and duplicate edges while deduping deps", () => {
   const extraRefusals = (ledger) =>
     buildCertificateGraph(CENSUS, { ledger }).refusals.filter((r) => r.code !== "probe_rc_nonzero");

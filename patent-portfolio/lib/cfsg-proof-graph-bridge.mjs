@@ -482,7 +482,16 @@ export function buildCertificateGraph(census, options = {}) {
       );
       continue;
     }
-    if (typeof row.path !== "string" || !row.path.trim()) {
+    // A census row read out of JSON has no compiler behind it, so the path is
+    // validated at this gate — not left for `planNodeIds` to throw on. A
+    // missing/blank path AND a string that is not a stable project-relative
+    // file (absolute, `..`-escaping, `.`) are the same refusal: one bad row
+    // must not crash the whole mount. `planNodeIds` still throws for these
+    // shapes when called directly — that is its own contract — but here they
+    // arrive as census data and are refused by name instead.
+    try {
+      normalizeSourceFile(row.path);
+    } catch {
       refuse("row_has_no_source_path", "an exec_leg row with no `path` has no project-relative source file", fqn);
       continue;
     }
