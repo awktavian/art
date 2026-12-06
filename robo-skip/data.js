@@ -543,9 +543,35 @@ const RoboSkipData = (() => {
         return '#' + parts.join('&');
     }
 
-    /** Decode URL hash back to state object. */
+    // URL-hash bounds, mirroring robo-skip/engine.js CurlingConst: a
+    // curling end holds at most 8 stones per team over 10 ends, so no
+    // legitimate game exceeds 80 points, and a stone in play lies on the
+    // sheet (|x| <= SHEET_WIDTH/2 + STONE_RADIUS, from BACK_LINE_Y -
+    // STONE_RADIUS to HOG_LINE_Y + 3). Anything outside these bounds in a
+    // shared link is crafted, not played.
+    const HASH_MAX_SCORE = 80;
+    const HASH_MAX_END = 10;
+    const HASH_MAX_STONES = 16;
+    const HASH_MAX_LENGTH = 8192;
+    const HASH_MAX_ABS_X = 2.431;
+    const HASH_MIN_Y = -1.974;
+    const HASH_MAX_Y = 9.401;
+    const HASH_UINT_RE = /^\d+$/;
+    const HASH_COORD_RE = /^-?\d+(?:\.\d+)?$/;
+
+    /**
+     * Decode URL hash back to state object.
+     *
+     * The hash is untrusted input (a crafted share link): score, end and
+     * hammer must be well-formed in-range values or the whole hash is
+     * refused (null), and only stones with finite, on-sheet coordinates
+     * under a real team are adopted, capped at HASH_MAX_STONES. A hash
+     * that fails validation is ignored by the caller, which falls back
+     * to stored / fresh state instead of adopting NaN scores or off-sheet
+     * stones into the simulation.
+     */
     function decodeHashToState(hash) {
-        if (!hash || hash.length < 2) return null;
+        if (!hash || hash.length < 2 || hash.length > HASH_MAX_LENGTH) return null;
         const params = new URLSearchParams(hash.slice(1));
 
         const score = params.get('s');
@@ -555,20 +581,37 @@ const RoboSkipData = (() => {
 
         if (!score || !end || !hammer) return null;
 
-        const [scoreRed, scoreYellow] = score.split('-').map(Number);
-        const currentEnd = parseInt(end);
+        const scoreParts = score.split('-');
+        if (scoreParts.length !== 2 || !scoreParts.every(p => HASH_UINT_RE.test(p))) return null;
+        const scoreRed = Number(scoreParts[0]);
+        const scoreYellow = Number(scoreParts[1]);
+        if (scoreRed > HASH_MAX_SCORE || scoreYellow > HASH_MAX_SCORE) return null;
+
+        if (!HASH_UINT_RE.test(end)) return null;
+        const currentEnd = Number(end);
+        if (currentEnd < 1 || currentEnd > HASH_MAX_END) return null;
+
+        if (hammer !== 'r' && hammer !== 'y') return null;
         const hammerTeam = hammer === 'r' ? 'red' : 'yellow';
 
         const stones = [];
         if (stonesStr) {
-            const decoded = decodeURIComponent(stonesStr);
+            let decoded;
+            try {
+                decoded = decodeURIComponent(stonesStr);
+            } catch (_) {
+                return null;
+            }
             for (const part of decoded.split(';')) {
-                const [team, x, y] = part.split(',');
-                stones.push({
-                    team: team === 'r' ? 'red' : 'yellow',
-                    x: parseFloat(x),
-                    y: parseFloat(y),
-                });
+                if (stones.length >= HASH_MAX_STONES) break;
+                const [team, xStr, yStr] = part.split(',');
+                if (team !== 'r' && team !== 'y') continue;
+                if (!HASH_COORD_RE.test(xStr || '') || !HASH_COORD_RE.test(yStr || '')) continue;
+                const x = Number(xStr);
+                const y = Number(yStr);
+                if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+                if (Math.abs(x) > HASH_MAX_ABS_X || y < HASH_MIN_Y || y > HASH_MAX_Y) continue;
+                stones.push({ team: team === 'r' ? 'red' : 'yellow', x, y });
             }
         }
 
