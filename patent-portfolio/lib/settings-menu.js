@@ -79,6 +79,11 @@ const DEVICE_PROFILES = {
 // must fall back to the device default instead of being adopted verbatim.
 const VALID_PRESETS = new Set(['emergency', 'low', 'medium', 'high', 'ultra']);
 
+// Boolean setting keys the rest of the museum understands. A write naming
+// any other key (unknown, `__proto__`, `constructor`, `toString`, …) or
+// carrying a non-boolean value must be refused, not adopted or persisted.
+const KNOWN_SETTING_KEYS = new Set(['postProcessing', 'particles', 'shadows', 'audio']);
+
 // ═══════════════════════════════════════════════════════════════════════════
 // SETTINGS MANAGER
 // ═══════════════════════════════════════════════════════════════════════════
@@ -122,8 +127,10 @@ export class SettingsManager {
     syncWithPerformanceManager(performanceManager) {
         if (performanceManager) {
             const pmPreset = performanceManager.getPresetName();
-            // Only sync if we haven't saved custom settings
-            if (!localStorage.getItem('museum-settings')) {
+            // Only sync if we haven't saved custom settings, and only adopt
+            // a whitelisted preset: a hostile getPresetName() must not put
+            // an arbitrary string where createPerfOverlay interpolates HTML.
+            if (!localStorage.getItem('museum-settings') && VALID_PRESETS.has(pmPreset)) {
                 this.currentPreset = pmPreset;
                 console.log(`Settings synced with PerformanceManager: ${pmPreset}`);
             }
@@ -264,11 +271,27 @@ export class SettingsManager {
     }
     
     saveSettings() {
+        // Sanitise at the store boundary as well as at the write methods:
+        // a caller that assigns this.currentPreset / this.adaptiveEnabled /
+        // this.settings directly must not be able to put a hostile preset,
+        // a non-boolean flag, or unknown/non-boolean settings keys in the
+        // store. Only the whitelisted preset, a boolean adaptive flag, and
+        // known boolean settings keys are ever persisted.
+        const settings = {};
+        for (const key of KNOWN_SETTING_KEYS) {
+            if (typeof this.settings?.[key] === 'boolean') {
+                settings[key] = this.settings[key];
+            }
+        }
         try {
             localStorage.setItem('museum-settings', JSON.stringify({
-                preset: this.currentPreset,
-                adaptive: this.adaptiveEnabled,
-                settings: this.settings
+                preset: VALID_PRESETS.has(this.currentPreset)
+                    ? this.currentPreset
+                    : this.deviceProfile.defaultPreset,
+                adaptive: typeof this.adaptiveEnabled === 'boolean'
+                    ? this.adaptiveEnabled
+                    : true,
+                settings
             }));
         } catch (e) {
             console.warn('Failed to save settings:', e);
@@ -382,6 +405,13 @@ export class SettingsManager {
     // ═══════════════════════════════════════════════════════════════════════
     
     setPreset(presetName) {
+        // Refuse unknown/hostile presets (e.g. an HTML string that
+        // createPerfOverlay would interpolate into innerHTML): keep the
+        // current preset and persist nothing.
+        if (!VALID_PRESETS.has(presetName)) {
+            console.warn(`Refused unknown preset: ${presetName}`);
+            return;
+        }
         this.currentPreset = presetName;
         this.saveSettings();
         
@@ -396,6 +426,13 @@ export class SettingsManager {
     }
     
     setSetting(key, value) {
+        // Refuse unknown keys (including `__proto__` / shadow keys) and
+        // non-boolean values: only known boolean flags may be adopted live
+        // or reach the store.
+        if (!KNOWN_SETTING_KEYS.has(key) || typeof value !== 'boolean') {
+            console.warn(`Refused setting ${key}: ${value}`);
+            return;
+        }
         this.settings[key] = value;
         this.saveSettings();
         
