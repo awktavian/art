@@ -535,6 +535,39 @@ export function highlightGlossaryTerms(text, glossary = GLOSSARY) {
     });
 }
 
+// Allowlisted colony hexes for the cross-reference dot in show(). Lookup is
+// own-key only (see crossRefItemHtml): an inherited member must never render.
+export const CROSS_REF_COLONY_HEX = { spark: '#FF6B35', forge: '#D4AF37', flow: '#4ECDC4', nexus: '#9B7EBD', beacon: '#F59E0B', grove: '#7EB77F', crystal: '#67D4E4' };
+export const CROSS_REF_DEFAULT_HEX = '#67D4E4';
+
+/**
+ * Build the innerHTML for one cross-reference item (show() feeds the result
+ * straight to innerHTML, so every interpolation is escaped or allowlisted —
+ * the same discipline ART-H18 applied to the glossary tooltip sink).
+ *
+ * - `rel.name` and the wing text pass through escapeHtml: the related rows are
+ *   first-party PATENTS constants today, but the argument is treated as text,
+ *   never as HTML.
+ * - the colony dot uses an own-key lookup against CROSS_REF_COLONY_HEX so
+ *   `colony: 'constructor'` falls back to the default hex instead of
+ *   stringifying an inherited function into the style attribute (the
+ *   GLOSSARY['constructor'] edge).
+ *
+ * @param {{ name?: unknown, colony?: unknown }} rel - Related patent row.
+ * @returns {string} HTML-safe markup for the item's innerHTML.
+ */
+export function crossRefItemHtml(rel) {
+    const colony = rel && typeof rel.colony === 'string' ? rel.colony : '';
+    const hex = Object.prototype.hasOwnProperty.call(CROSS_REF_COLONY_HEX, colony)
+        ? CROSS_REF_COLONY_HEX[colony]
+        : CROSS_REF_DEFAULT_HEX;
+    return `
+        <span class="cross-ref-colony" style="background:${hex}"></span>
+        <span class="cross-ref-name">${escapeHtml(rel?.name ?? '')}</span>
+        <span class="cross-ref-wing">${escapeHtml(colony)}</span>
+    `;
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // INFO PANEL CLASS
 // ═══════════════════════════════════════════════════════════════════════════
@@ -1355,15 +1388,10 @@ export class InfoPanel {
         if (related.length > 0) {
             crossRefSection.style.display = 'block';
             crossRefList.innerHTML = '';
-            const colonyHexMap = { spark: '#FF6B35', forge: '#D4AF37', flow: '#4ECDC4', nexus: '#9B7EBD', beacon: '#F59E0B', grove: '#7EB77F', crystal: '#67D4E4' };
             for (const rel of related) {
                 const item = document.createElement('div');
                 item.className = 'cross-ref-item';
-                item.innerHTML = `
-                    <span class="cross-ref-colony" style="background:${colonyHexMap[rel.colony] || '#67D4E4'}"></span>
-                    <span class="cross-ref-name">${rel.name}</span>
-                    <span class="cross-ref-wing">${rel.colony}</span>
-                `;
+                item.innerHTML = crossRefItemHtml(rel);
                 item.addEventListener('click', () => this.show(rel.id));
                 crossRefList.appendChild(item);
             }
