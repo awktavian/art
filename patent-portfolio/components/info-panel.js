@@ -471,6 +471,71 @@ function getCategoryName(cat) {
 export const PATENTS = Object.freeze([...P1_P2_PATENTS, ...P3_PATENTS]);
 
 // ═══════════════════════════════════════════════════════════════════════════
+// GLOSSARY HTML HELPERS  (exported so the hardening is unit-testable —
+// ART-H18: the highlight helper feeds innerHTML at five call sites, so it
+// must treat its argument as TEXT and never let input or definition markup
+// through unescaped.)
+// ═══════════════════════════════════════════════════════════════════════════
+
+const HTML_ESCAPES = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
+
+/** Escape a string for safe interpolation into HTML text and double-quoted
+ *  attribute values. `&` first so entity ampersands are never re-escaped. */
+export function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, (c) => HTML_ESCAPES[c]);
+}
+
+/** Own-property glossary lookup: `GLOSSARY['constructor']` and friends must
+ *  return undefined, not an inherited function the tooltip would stringify. */
+export function glossaryDefinition(term) {
+    if (typeof term !== 'string') return undefined;
+    return Object.prototype.hasOwnProperty.call(GLOSSARY, term) ? GLOSSARY[term] : undefined;
+}
+
+/**
+ * Highlight glossary terms in plain text, returning HTML-safe markup.
+ *
+ * The input is treated as TEXT: it is escaped first, then a single-pass
+ * alternation scan wraps matched terms in spans. One pass means inserted
+ * markup is never re-scanned (the old per-term loop could match "EFE" inside
+ * a previously emitted data-term="EFE-CBF" attribute); escaping first means
+ * no input or definition character reaches a parser, whatever the consumer
+ * does with the result.
+ *
+ * @param {string} text - Plain text to process.
+ * @param {Record<string, string>} [glossary] - term→definition map; defaults
+ *   to the module GLOSSARY (parameter is for tests).
+ * @returns {string} HTML-safe string with glossary terms wrapped in spans.
+ */
+export function highlightGlossaryTerms(text, glossary = GLOSSARY) {
+    if (!text) return '';
+    const source = glossary || GLOSSARY;
+    const escaped = escapeHtml(text);
+    // Sort terms by length (longest first) so "EFE-CBF" wins over "EFE" in
+    // the alternation; escape regex metacharacters exactly as before.
+    const terms = Object.keys(source)
+        .filter((t) => typeof source[t] === 'string')
+        .sort((a, b) => b.length - a.length);
+    if (terms.length === 0) return escaped;
+    const alternation = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+    // Word-boundary semantics preserved: ASCII terms need (?<!\w)/(?!\w);
+    // non-ASCII boundary terms (e.g. "h(x) ≥ 0") never had a \w neighbour in
+    // practice, and the lookbehind/lookahead stay exact for them too.
+    const regex = new RegExp(`(?<!\\w)(?:${alternation})(?!\\w)`, 'gi');
+    return escaped.replace(regex, (match) => {
+        // The alternation matched case-insensitively; recover the canonical
+        // key the definition and data-term belong to.
+        const term = terms.find((t) => t.toLowerCase() === match.toLowerCase());
+        if (!term) return match;
+        const def = source[term];
+        const label = escapeHtml(`${term}: ${def.substring(0, 80)}...`);
+        // `match` is a slice of already-escaped text and glossary terms
+        // contain no escapable characters, so it is safe verbatim here.
+        return `<span class="glossary-highlight" data-term="${escapeHtml(term)}" tabindex="0" role="button" aria-label="${label}">${match}</span>`;
+    });
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // INFO PANEL CLASS
 // ═══════════════════════════════════════════════════════════════════════════
 
@@ -1161,11 +1226,14 @@ export class InfoPanel {
         
         // Glossary tooltip hover/focus handling
         const showTooltipFor = (target) => {
+            // data-term is read back off the DOM, so it is untrusted here even
+            // though we wrote it ourselves: an injected .glossary-highlight node
+            // can carry any term. Own-key lookup + escape before innerHTML.
             const term = target.dataset.term;
-            const def = GLOSSARY[term];
-            if (!def) return;
+            const def = glossaryDefinition(term);
+            if (def === undefined) return;
             const tooltip = this.element.querySelector('.glossary-tooltip');
-            tooltip.innerHTML = `<span class="glossary-term">${term}</span>${def}`;
+            tooltip.innerHTML = `<span class="glossary-term">${escapeHtml(term)}</span>${escapeHtml(def)}`;
             tooltip.style.display = 'block';
             const rect = target.getBoundingClientRect();
             tooltip.style.left = Math.min(rect.left, window.innerWidth - 320) + 'px';
@@ -1321,19 +1389,7 @@ export class InfoPanel {
      * @returns {string} HTML with glossary terms wrapped in spans.
      */
     _highlightGlossaryTerms(text) {
-        if (!text) return '';
-        let result = text;
-        // Sort terms by length (longest first) to avoid partial matches
-        const terms = Object.keys(GLOSSARY).sort((a, b) => b.length - a.length);
-        for (const term of terms) {
-            // Case-insensitive match, but only on word boundaries (rough)
-            const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-            const regex = new RegExp(`(?<![<\\w])${escaped}(?![\\w>])`, 'gi');
-            result = result.replace(regex, (match) =>
-                `<span class="glossary-highlight" data-term="${term}" tabindex="0" role="button" aria-label="${term}: ${GLOSSARY[term].substring(0, 80)}...">${match}</span>`
-            );
-        }
-        return result;
+        return highlightGlossaryTerms(text);
     }
     
     /**
