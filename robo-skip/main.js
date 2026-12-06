@@ -4297,6 +4297,19 @@ const gameBrowser = {
     selectedEnds: null,
 };
 
+// Team names and scores in the game browser come from the CurlingIO
+// API (via a CORS proxy) or from the localStorage event cache — both
+// untrusted channels. They are interpolated into innerHTML below, so
+// escape them at every sink. Well-formed names/scores render unchanged.
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 function toggleGameBrowser() {
     const overlay = document.getElementById('game-browser');
     const visible = overlay.classList.toggle('visible');
@@ -4362,10 +4375,10 @@ async function loadTournamentGames(tourney) {
 
         cardsEl.innerHTML = games.map((g, i) => {
             const winner = g.team1.result === 'won' ? 1 : 2;
-            return `<button class="game-card" data-idx="${i}" aria-label="${g.team1.name} ${g.team1.score} vs ${g.team2.score} ${g.team2.name}">
-                <span class="game-card__team game-card__team--left ${winner === 1 ? 'game-card__winner' : ''}">${g.team1.name}</span>
-                <span class="game-card__score">${g.team1.score} - ${g.team2.score}</span>
-                <span class="game-card__team game-card__team--right ${winner === 2 ? 'game-card__winner' : ''}">${g.team2.name}</span>
+            return `<button class="game-card" data-idx="${i}" aria-label="${escapeHtml(g.team1.name)} ${escapeHtml(g.team1.score)} vs ${escapeHtml(g.team2.score)} ${escapeHtml(g.team2.name)}">
+                <span class="game-card__team game-card__team--left ${winner === 1 ? 'game-card__winner' : ''}">${escapeHtml(g.team1.name)}</span>
+                <span class="game-card__score">${escapeHtml(g.team1.score)} - ${escapeHtml(g.team2.score)}</span>
+                <span class="game-card__team game-card__team--right ${winner === 2 ? 'game-card__winner' : ''}">${escapeHtml(g.team2.name)}</span>
             </button>`;
         }).join('');
 
@@ -4376,7 +4389,7 @@ async function loadTournamentGames(tourney) {
             });
         });
     } catch (err) {
-        cardsEl.innerHTML = `<p class="game-browser__loading" style="color:var(--negative)">Error: ${err.message}</p>`;
+        cardsEl.innerHTML = `<p class="game-browser__loading" style="color:var(--negative)">Error: ${escapeHtml(err.message)}</p>`;
     }
 }
 
@@ -4394,8 +4407,8 @@ function showGameDetail(game) {
     // Header
     const headerEl = document.getElementById('game-detail-header');
     headerEl.innerHTML = `
-        <div class="game-detail__teams">${game.team1.name} vs ${game.team2.name}</div>
-        <div class="game-detail__final">${game.team1.score} - ${game.team2.score}</div>
+        <div class="game-detail__teams">${escapeHtml(game.team1.name)} vs ${escapeHtml(game.team2.name)}</div>
+        <div class="game-detail__final">${escapeHtml(game.team1.score)} - ${escapeHtml(game.team2.score)}</div>
     `;
 
     // Linescore
@@ -4408,7 +4421,7 @@ function showGameDetail(game) {
     headerRow += '<th class="total">T</th>';
 
     const makeRow = (team, teamNum) => {
-        let row = `<td>${team.name}</td>`;
+        let row = `<td>${escapeHtml(team.name)}</td>`;
         for (let i = 0; i < numEnds; i++) {
             const s = team.endScores[i] || 0;
             const isHammer = ends[i].hammerTeam === teamNum;
@@ -4417,9 +4430,9 @@ function showGameDetail(game) {
                 ? (isHammer ? 'scored' : 'stolen')
                 : (otherScore > 0 ? '' : 'blank');
             const hammerCls = isHammer ? ' hammer' : '';
-            row += `<td class="${cls}${hammerCls}">${s}</td>`;
+            row += `<td class="${cls}${hammerCls}">${escapeHtml(s)}</td>`;
         }
-        row += `<td class="total">${team.score}</td>`;
+        row += `<td class="total">${escapeHtml(team.score)}</td>`;
         return row;
     };
 
@@ -4444,7 +4457,7 @@ function showGameDetail(game) {
         const pct = Math.round(wp1val * 100);
         const color = pct > 55 ? 'var(--positive)' : pct < 45 ? 'var(--negative)' : 'var(--ice)';
         return `<div class="wp-bar" style="height:${Math.max(pct, 3)}%;background:${color}" data-end="${i}">
-            <span class="wp-bar__tooltip">End ${end.end}: ${game.team1.name} ${pct}%</span>
+            <span class="wp-bar__tooltip">End ${end.end}: ${escapeHtml(game.team1.name)} ${pct}%</span>
         </div>`;
     }).join('');
 
@@ -4579,8 +4592,8 @@ function renderEndSummary(idx) {
     const end = ends[idx];
     const s1 = game.team1.endScores[idx] || 0;
     const s2 = game.team2.endScores[idx] || 0;
-    const hammerTeamName = end.hammerTeam === 1 ? game.team1.name : game.team2.name;
-    const nonHammerName = end.hammerTeam === 1 ? game.team2.name : game.team1.name;
+    const hammerTeamName = escapeHtml(end.hammerTeam === 1 ? game.team1.name : game.team2.name);
+    const nonHammerName = escapeHtml(end.hammerTeam === 1 ? game.team2.name : game.team1.name);
 
     // Determine end outcome type
     let outcomeType, outcomeLabel, outcomeText;
@@ -4590,7 +4603,7 @@ function renderEndSummary(idx) {
         outcomeText = `${hammerTeamName} kept hammer — no points scored.`;
     } else {
         const hammerScored = (end.hammerTeam === 1 && s1 > 0) || (end.hammerTeam === 2 && s2 > 0);
-        const scoringTeam = s1 > 0 ? game.team1.name : game.team2.name;
+        const scoringTeam = escapeHtml(s1 > 0 ? game.team1.name : game.team2.name);
         const points = Math.max(s1, s2);
 
         if (hammerScored) {
@@ -4648,8 +4661,8 @@ function renderEndSummary(idx) {
                 <span class="end-summary__badge end-summary__badge--${outcomeType}">${outcomeLabel}</span>
             </div>
             <div class="end-summary__score-line">
-                ${game.team1.name} ${end.runningScore1} — ${end.runningScore2} ${game.team2.name}
-                <span class="end-summary__score-change">${s1 > 0 ? `(+${s1})` : s2 > 0 ? `(+${s2})` : '(0-0)'}</span>
+                ${escapeHtml(game.team1.name)} ${escapeHtml(end.runningScore1)} — ${escapeHtml(end.runningScore2)} ${escapeHtml(game.team2.name)}
+                <span class="end-summary__score-change">${s1 > 0 ? `(+${escapeHtml(s1)})` : s2 > 0 ? `(+${escapeHtml(s2)})` : '(0-0)'}</span>
             </div>
             <div class="end-summary__narrative">${outcomeText}</div>
             <div class="end-summary__stats">
@@ -4663,7 +4676,7 @@ function renderEndSummary(idx) {
                 </div>
                 <div class="end-summary__stat">
                     <span class="end-summary__stat-value">${Math.round(wpAfter * 100)}%</span>
-                    <span class="end-summary__stat-label">${game.team1.name.split(' ').pop()} WP</span>
+                    <span class="end-summary__stat-label">${escapeHtml(game.team1.name.split(' ').pop())} WP</span>
                 </div>
             </div>
             <div class="end-summary__wp-swing">
@@ -4672,7 +4685,7 @@ function renderEndSummary(idx) {
                     <div class="end-summary__wp-swing-fill" style="width:${Math.round(wpAfter * 100)}%;background:${swingColor}"></div>
                 </div>
                 <span class="end-summary__wp-swing-text" style="color:${swingColor}">
-                    ${wpDirection === 'flat' ? 'No swing' : `${wpSwingPct}pp ${wpDirection === 'up' ? 'for' : 'against'} ${game.team1.name.split(' ').pop()}`}
+                    ${wpDirection === 'flat' ? 'No swing' : `${wpSwingPct}pp ${wpDirection === 'up' ? 'for' : 'against'} ${escapeHtml(game.team1.name.split(' ').pop())}`}
                 </span>
             </div>
         </div>
