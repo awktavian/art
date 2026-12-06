@@ -352,7 +352,7 @@ function initSoundToggle() {
 
     btn.addEventListener('click', () => {
         SoundSystem.enabled = !SoundSystem.enabled;
-        localStorage.setItem('kagami_sound_enabled', SoundSystem.enabled);
+        localStorage.setItem('kagami_sound_enabled', SoundSystem.enabled ? 'true' : 'false');
 
         if (SoundSystem.enabled) {
             btn.classList.remove('muted');
@@ -483,17 +483,25 @@ const DiscoverySystem = {
     foundCount: 0,
 
     init() {
-        // Load from localStorage
+        // Load from localStorage. Only a literal boolean true under a known
+        // discovery key counts as found: any other truthy value (1, "true",
+        // {}, ...) is not adopted, and iterating the KNOWN keys (never the
+        // row's own keys) means a "__proto__"/"constructor" row key can
+        // never resolve through the prototype chain onto
+        // Object.prototype via `this.discoveries[key].found = ...`.
+        this.foundCount = 0;
         const saved = localStorage.getItem('kagami_dry_discoveries');
         if (saved) {
             try {
                 const parsed = JSON.parse(saved);
-                Object.keys(parsed).forEach(key => {
-                    if (this.discoveries[key]) {
-                        this.discoveries[key].found = parsed[key];
-                        if (parsed[key]) this.foundCount++;
+                if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+                    for (const key of Object.keys(this.discoveries)) {
+                        if (parsed[key] === true) {
+                            this.discoveries[key].found = true;
+                            this.foundCount++;
+                        }
                     }
-                });
+                }
             } catch (e) {
                 console.log('Could not load discoveries');
             }

@@ -55,20 +55,42 @@ const RoboSkipData = (() => {
     const CACHE_PREFIX = 'roboskip_';
     const CACHE_TTL_MS = 3600000; // 1 hour
 
+    function isPlainObject(value) {
+        return typeof value === 'object' && value !== null && !Array.isArray(value);
+    }
+
+    // A cached row is adopted only when it is a plain-object event payload
+    // carrying a finite, non-future, unexpired timestamp. Anything else —
+    // a non-object row or payload, or a missing / non-numeric / future ts
+    // (whose NaN age never passed the TTL check) — is evicted and treated
+    // as a miss so the caller re-fetches instead of serving it verbatim.
     function cacheGet(key) {
         try {
             const raw = localStorage.getItem(CACHE_PREFIX + key);
             if (!raw) return null;
-            const { data, ts } = JSON.parse(raw);
-            if (Date.now() - ts > CACHE_TTL_MS) {
+            const parsed = JSON.parse(raw);
+            if (!isPlainObject(parsed) || !isPlainObject(parsed.data)) {
                 localStorage.removeItem(CACHE_PREFIX + key);
                 return null;
             }
-            return data;
+            const ts = parsed.ts;
+            if (typeof ts !== 'number' || !Number.isFinite(ts)) {
+                localStorage.removeItem(CACHE_PREFIX + key);
+                return null;
+            }
+            const now = Date.now();
+            if (ts > now || now - ts > CACHE_TTL_MS) {
+                localStorage.removeItem(CACHE_PREFIX + key);
+                return null;
+            }
+            return parsed.data;
         } catch (_) { return null; }
     }
 
+    // Only a plain-object event payload is ever written to the cache; a
+    // non-object API response must not be persisted and later served back.
     function cacheSet(key, data) {
+        if (!isPlainObject(data)) return;
         try {
             localStorage.setItem(CACHE_PREFIX + key, JSON.stringify({ data, ts: Date.now() }));
         } catch (_) { /* quota exceeded */ }
