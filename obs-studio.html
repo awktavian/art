@@ -1337,14 +1337,41 @@ body.large-text .architecture pre {
 // STATE
 // ═══════════════════════════════════════════════════════════════
 
+// === STORAGE HELPERS (ART-H7) START ===
+// Persisted rows are adopted only through these helpers: a polluted
+// localStorage row must not crash the page, inflate the secrets count,
+// or be re-saved verbatim. Only known secret keys survive (first-seen
+// order); only a digits-only safe-integer visit count is adopted.
+const KNOWN_SECRETS = ['kanji_cycle', 'konami', 'robert', 'katie', 'kristi', 'becky', 'family'];
+function readStoredVisits(key) {
+    const raw = localStorage.getItem(key);
+    if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return 0;
+    const n = Number(raw);
+    return Number.isSafeInteger(n) ? n : 0;
+}
+function readStoredSecrets(key) {
+    let parsed;
+    try { parsed = JSON.parse(localStorage.getItem(key)); } catch { return []; }
+    if (!Array.isArray(parsed)) return [];
+    const seen = new Set();
+    const clean = [];
+    for (const entry of parsed) {
+        if (typeof entry !== 'string' || !KNOWN_SECRETS.includes(entry) || seen.has(entry)) continue;
+        seen.add(entry);
+        clean.push(entry);
+    }
+    return clean;
+}
+// === STORAGE HELPERS END ===
+
 const state = {
     mouse: { x: 0, y: 0, targetX: 0, targetY: 0 },
     ring: { x: 0, y: 0 },
     audio: { ctx: null, playing: false, nodes: {} },
     konami: { sequence: [], target: [38,38,40,40,37,39,37,39,66,65] },
     typed: { buffer: '', timeout: null },
-    visits: parseInt(localStorage.getItem('kagami_obs_visits') || '0') + 1,
-    secrets: JSON.parse(localStorage.getItem('kagami_obs_secrets') || '[]'),
+    visits: readStoredVisits('kagami_obs_visits') + 1,
+    secrets: readStoredSecrets('kagami_obs_secrets'),
     particles: [],
     trails: [],
     family: {

@@ -759,10 +759,37 @@ domino_materials = [
 (function() {
     'use strict';
     
+    // === STORAGE HELPERS (ART-H7) START ===
+    // Persisted rows are adopted only through these helpers: a polluted
+    // localStorage row must not crash the page, inflate the secrets count,
+    // or be re-saved verbatim. Only known secret keys survive (first-seen
+    // order); only a digits-only safe-integer visit count is adopted.
+    const KNOWN_SECRETS = ['watch', 'swift', 'escalate', 'kagami', 'kubrick', 'konami', 'mirror'];
+    function readStoredVisits(key) {
+        const raw = localStorage.getItem(key);
+        if (typeof raw !== 'string' || !/^\d+$/.test(raw)) return 0;
+        const n = Number(raw);
+        return Number.isSafeInteger(n) ? n : 0;
+    }
+    function readStoredSecrets(key) {
+        let parsed;
+        try { parsed = JSON.parse(localStorage.getItem(key)); } catch { return []; }
+        if (!Array.isArray(parsed)) return [];
+        const seen = new Set();
+        const clean = [];
+        for (const entry of parsed) {
+            if (typeof entry !== 'string' || !KNOWN_SECRETS.includes(entry) || seen.has(entry)) continue;
+            seen.add(entry);
+            clean.push(entry);
+        }
+        return clean;
+    }
+    // === STORAGE HELPERS END ===
+
     const state = {
         loaded: false,
-        visits: parseInt(localStorage.getItem('attic_visits') || '0') + 1,
-        secretsFound: JSON.parse(localStorage.getItem('attic_secrets') || '[]'),
+        visits: readStoredVisits('attic_visits') + 1,
+        secretsFound: readStoredSecrets('attic_secrets'),
         mouseX: window.innerWidth / 2,
         mouseY: window.innerHeight / 2,
         typedBuffer: '',
