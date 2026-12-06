@@ -963,6 +963,118 @@
     // ═══ GAME STATE ═════════════════════════════════════════════════════════
     function deckCard(id,upgraded,fused,fusedData){return{id,upgraded:!!upgraded,fused:!!fused,fusedData:fusedData||null};}
 
+    // === STORAGE HELPERS (ART-H11) START ===
+    // Persisted rows are attacker-controllable (localStorage is writable by
+    // any script/extension on the origin, and by a hand-edited export). Every
+    // read path rebuilds a clean view through these helpers and every write
+    // path persists only that view; nothing below adopts a stored row
+    // verbatim. Registries (CARDS/RELICS/POTIONS/FUSION_RECIPES) are passed
+    // in so the helpers stay pure and unit-testable.
+    function _isPlain(o){return typeof o==='object'&&o!==null&&!Array.isArray(o);}
+    function _finite(v){return typeof v==='number'&&Number.isFinite(v);}
+    function _intIn(v,fallback,min,max){if(!_finite(v))return fallback;const n=Math.floor(v);return Math.max(min,Math.min(max,n));}
+    function _cleanPlayer(raw){
+      const p={q:0,r:0,hp:60,maxHp:60,block:0,energy:0,maxEnergy:3,gold:99,strength:0,dexterity:0,thorn:0,artifact:0,vulnerable:0,weak:0,frail:0,nextAttackBonus:0,attacksWithBonus:0,attackBonus:0,cardsPlayedThisTurn:0,hexesMovedThisTurn:0,nextCardFree:false,nextCardDouble:false,retainAllBlock:false,canopyActive:0,nextTurnBlock:0,extraDrawNext:0};
+      if(!_isPlain(raw))return p;
+      p.q=_intIn(raw.q,0,-2,2);p.r=_intIn(raw.r,0,-2,2);
+      p.hp=_intIn(raw.hp,p.hp,0,9999);p.maxHp=_intIn(raw.maxHp,p.maxHp,1,9999);
+      p.block=_intIn(raw.block,0,0,9999);p.energy=_intIn(raw.energy,0,0,99);p.maxEnergy=_intIn(raw.maxEnergy,3,0,99);
+      p.gold=_intIn(raw.gold,99,0,999999999);
+      for(const k of ['strength','dexterity','thorn','artifact','vulnerable','weak','frail','nextAttackBonus','attacksWithBonus','attackBonus','cardsPlayedThisTurn','hexesMovedThisTurn','canopyActive','nextTurnBlock','extraDrawNext'])p[k]=_intIn(raw[k],p[k],-9999,9999);
+      for(const k of ['nextCardFree','nextCardDouble','retainAllBlock'])p[k]=raw[k]===true;
+      return p;
+    }
+    function _cleanDeck(raw,cardIds,fused){
+      if(!Array.isArray(raw))return[];
+      const out=[];const max=200;
+      for(const c of raw){
+        if(out.length>=max)break;
+        if(!_isPlain(c)||typeof c.id!=='string'||!c.id)continue;
+        const isFused=c.id.startsWith('fused_')&&fused&&Object.prototype.hasOwnProperty.call(fused,c.id.slice(6));
+        if(isFused){out.push({id:c.id,upgraded:c.upgraded===true,fused:true,fusedData:{...fused[c.id.slice(6)],id:c.id}});continue;}
+        if(cardIds.indexOf(c.id)===-1)continue;
+        out.push({id:c.id,upgraded:c.upgraded===true,fused:false,fusedData:null});
+      }
+      return out;
+    }
+    function _cleanIdList(raw,ids,max){
+      if(!Array.isArray(raw))return[];
+      const out=[];
+      for(const v of raw){if(typeof v!=='string'||!v||ids.indexOf(v)===-1||out.indexOf(v)!==-1)continue;out.push(v);if(out.length>=max)break;}
+      return out;
+    }
+    function _cleanPotions(raw,potionIds){
+      if(!Array.isArray(raw))return[];
+      const out=[];
+      for(const v of raw){if(out.length>=2)break;if(v===null){out.push(null);continue;}if(typeof v==='string'&&v&&potionIds.indexOf(v)!==-1)out.push(v);}
+      return out;
+    }
+    function _cleanVisited(raw){
+      if(!Array.isArray(raw))return[];
+      const out=[];
+      for(const v of raw){
+        if(typeof v!=='string')continue;
+        const m=/^(-?\d+),(-?\d+)$/.exec(v);if(!m)continue;
+        const q=parseInt(m[1],10),r=parseInt(m[2],10);
+        if(q<-2||q>2||r<-2||r>2)continue;
+        const key=q+','+r;if(out.indexOf(key)===-1)out.push(key);
+      }
+      return out;
+    }
+    function cleanSaveState(raw,reg){
+      if(!_isPlain(raw))return null;
+      reg=reg||{};
+      return{
+        player:_cleanPlayer(raw.player),
+        deck:_cleanDeck(raw.deck,reg.cardIds||[],reg.fused||{}),
+        relics:_cleanIdList(raw.relics,reg.relicIds||[],100),
+        potions:_cleanPotions(raw.potions,reg.potionIds||[]),
+        act:_intIn(raw.act,1,1,3),floor:_intIn(raw.floor,0,0,9999),
+        mapRow:_intIn(raw.mapRow,0,0,9999),mapCol:_intIn(raw.mapCol,0,0,9999),
+        visited:_cleanVisited(raw.visited),
+        score:_intIn(raw.score,0,0,999999999),totalDamageDealt:_intIn(raw.totalDamageDealt,0,0,999999999),
+        cardsPlayed:_intIn(raw.cardsPlayed,0,0,999999),turnsPlayed:_intIn(raw.turnsPlayed,0,0,999999),
+        ascension:_intIn(raw.ascension,0,0,20),removals:_intIn(raw.removals,0,0,9999),
+        isDaily:raw.isDaily===true,dailySeed:_intIn(raw.dailySeed,0,0,99999999),
+      };
+    }
+    function cleanMeta(raw){
+      if(!_isPlain(raw))return{ascension:0,bestScore:0,wins:0};
+      return{ascension:_intIn(raw.ascension,0,0,20),bestScore:_intIn(raw.bestScore,0,0,999999999),wins:_intIn(raw.wins,0,0,999999)};
+    }
+    function cleanMetaPatch(data){
+      if(!_isPlain(data))return{};
+      const out={};
+      if(_finite(data.ascension))out.ascension=_intIn(data.ascension,0,0,20);
+      if(_finite(data.bestScore))out.bestScore=_intIn(data.bestScore,0,0,999999999);
+      if(_finite(data.wins))out.wins=_intIn(data.wins,0,0,999999);
+      return out;
+    }
+    function cleanWallet(raw){
+      if(!_isPlain(raw))return{shards:0,cosmetics:[]};
+      const cosmetics=[];
+      if(Array.isArray(raw.cosmetics))for(const v of raw.cosmetics){if(typeof v==='string'&&v&&cosmetics.indexOf(v)===-1)cosmetics.push(v);if(cosmetics.length>=100)break;}
+      return{shards:_intIn(raw.shards,0,0,999999999),cosmetics};
+    }
+    function _cleanEpisodeData(raw){
+      if(!_isPlain(raw))return{};
+      const out={};
+      for(const k of Object.keys(raw)){if(k==='__proto__'||k==='constructor'||k==='prototype')continue;const v=raw[k];if(v===null||typeof v==='string'||typeof v==='boolean'||_finite(v))out[k]=v;}
+      return out;
+    }
+    function cleanEpisodes(raw){
+      if(!Array.isArray(raw))return[];
+      const out=[];
+      for(const ep of raw){
+        if(!_isPlain(ep)||typeof ep.content!=='string'||!ep.content)continue;
+        out.push({'@type':'MemoryEpisode',content:ep.content,created:typeof ep.created==='string'?ep.created:'',data:_cleanEpisodeData(ep.data)});
+        if(out.length>=50)break;
+      }
+      return out;
+    }
+    // === STORAGE HELPERS END ===
+    const ROGUE_REGISTRY={cardIds:Object.keys(CARDS),fused:FUSION_RECIPES,relicIds:Object.keys(RELICS),potionIds:POTION_IDS};
+
     class Game {
       constructor(){ this.hexes=HEX.allHexes(2); this.hexSet=new Set(this.hexes.map(([q,r])=>HEX.key(q,r))); this.reset(); }
       reset(){
@@ -977,8 +1089,8 @@
         this.intentsRevealed=false;this.removals=0;this.justDrewCards=false;
         this.isDaily=false;this.isPuzzle=false;this.dailySeed=0;this.rng=Math.random;
       }
-      loadMeta(){try{return JSON.parse(localStorage.getItem(META_KEY))||{};}catch(e){return{};}}
-      saveMeta(data){try{const m=this.loadMeta();Object.assign(m,data);localStorage.setItem(META_KEY,JSON.stringify(m));}catch(e){}}
+      loadMeta(){try{return cleanMeta(JSON.parse(localStorage.getItem(META_KEY)));}catch(e){return cleanMeta(null);}}
+      saveMeta(data){try{const m={...this.loadMeta(),...cleanMetaPatch(data)};localStorage.setItem(META_KEY,JSON.stringify(cleanMeta(m)));}catch(e){}}
       hexExists(q,r){return this.hexSet.has(HEX.key(q,r));}
       isHexEmpty(q,r){if(q===this.player.q&&r===this.player.r)return false;return!this.enemies.some(e=>e.hp>0&&e.q===q&&e.r===r);}
       getEnemyAt(q,r){return this.enemies.find(e=>e.hp>0&&e.q===q&&e.r===r);}
@@ -1281,17 +1393,17 @@
             visited:[...this.visited],score:this.score,totalDamageDealt:this.totalDamageDealt,
             cardsPlayed:this.cardsPlayed,turnsPlayed:this.turnsPlayed,ascension:this.ascension,
             removals:this.removals,isDaily:this.isDaily,dailySeed:this.dailySeed};
-          localStorage.setItem(SAVE_KEY,JSON.stringify(state));
+          localStorage.setItem(SAVE_KEY,JSON.stringify(cleanSaveState(state,ROGUE_REGISTRY)));
         }catch(e){}
       }
       loadRun(){
         try{
-          const s=JSON.parse(localStorage.getItem(SAVE_KEY));if(!s)return false;
-          Object.assign(this.player,s.player);this.deck=s.deck;this.relics=s.relics;this.potions=s.potions;
+          const s=cleanSaveState(JSON.parse(localStorage.getItem(SAVE_KEY)),ROGUE_REGISTRY);if(!s)return false;
+          this.player=s.player;this.deck=s.deck;this.relics=s.relics;this.potions=s.potions;
           this.act=s.act;this.floor=s.floor;this.mapRow=s.mapRow;this.mapCol=s.mapCol;
           this.visited=new Set(s.visited);this.score=s.score;this.totalDamageDealt=s.totalDamageDealt;
           this.cardsPlayed=s.cardsPlayed;this.turnsPlayed=s.turnsPlayed;this.ascension=s.ascension;
-          this.removals=s.removals||0;this.isDaily=s.isDaily;this.dailySeed=s.dailySeed;
+          this.removals=s.removals;this.isDaily=s.isDaily;this.dailySeed=s.dailySeed;
           return true;
         }catch(e){return false;}
       }
@@ -1617,7 +1729,7 @@
         await this.showBanner('Mirror Puzzle #'+(seed%10000),800);
         this.render();
       }
-      saveEpisode(type,data){try{const ep={'@type':'MemoryEpisode',content:'Game '+type,created:new Date().toISOString(),data};const ex=JSON.parse(localStorage.getItem(EP_KEY)||'[]');ex.push(ep);if(ex.length>50)ex.splice(0,ex.length-50);localStorage.setItem(EP_KEY,JSON.stringify(ex));}catch(e){}}
+      saveEpisode(type,data){try{if(typeof type!=='string'||!type)return;const ep={'@type':'MemoryEpisode',content:'Game '+type,created:new Date().toISOString(),data:_cleanEpisodeData(data)};const ex=cleanEpisodes(JSON.parse(localStorage.getItem(EP_KEY)||'[]'));ex.push(ep);if(ex.length>50)ex.splice(0,ex.length-50);localStorage.setItem(EP_KEY,JSON.stringify(cleanEpisodes(ex)));}catch(e){}}
     }
 
     // ═══ SHARE GRID ════════════════════════════════════════════════════════
@@ -1668,11 +1780,11 @@
     // ═══ WALLET SDK STUB ═══════════════════════════════════════════════════
     class KagamiWallet {
       constructor(){this.shards=0;this.cosmetics=[];this.loaded=false;}
-      async load(){try{const d=JSON.parse(localStorage.getItem('kagami:wallet')||'{}');this.shards=d.shards||0;this.cosmetics=d.cosmetics||[];this.loaded=true;}catch(e){}}
-      async save(){try{localStorage.setItem('kagami:wallet',JSON.stringify({shards:this.shards,cosmetics:this.cosmetics}));}catch(e){}}
-      async earnShards(n){this.shards+=n;await this.save();}
-      async spendShards(n){if(this.shards<n)return false;this.shards-=n;await this.save();return true;}
-      async purchaseCosmetic(id,cost){if(await this.spendShards(cost)){this.cosmetics.push(id);await this.save();return true;}return false;}
+      async load(){try{const d=cleanWallet(JSON.parse(localStorage.getItem('kagami:wallet')||'{}'));this.shards=d.shards;this.cosmetics=d.cosmetics;this.loaded=true;}catch(e){}}
+      async save(){try{const d=cleanWallet({shards:this.shards,cosmetics:this.cosmetics});this.shards=d.shards;this.cosmetics=d.cosmetics;localStorage.setItem('kagami:wallet',JSON.stringify(d));}catch(e){}}
+      async earnShards(n){if(!Number.isFinite(n)||n<0)return;this.shards+=Math.floor(n);await this.save();}
+      async spendShards(n){if(!Number.isFinite(n)||n<0||this.shards<n)return false;this.shards-=Math.floor(n);await this.save();return true;}
+      async purchaseCosmetic(id,cost){if(typeof id!=='string'||!id)return false;if(await this.spendShards(cost)){this.cosmetics.push(id);await this.save();return true;}return false;}
     }
     const wallet = new KagamiWallet();
     wallet.load();
