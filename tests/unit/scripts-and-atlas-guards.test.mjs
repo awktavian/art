@@ -5,7 +5,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
@@ -13,9 +13,12 @@ import { fileURLToPath } from "node:url";
 
 import {
   isNoIndex,
+  missingTags,
+  pageDescription,
   pathForUrl,
   resolveRelative,
 } from "../../scripts/complete-metadata.mjs";
+import { gradeArtLegs } from "../../scripts/twin-register.mjs";
 import {
   createPagesServer,
   mimeTypes,
@@ -102,6 +105,88 @@ test("complete-metadata bounds path resolution to repo root, strips query/hash, 
   assert.equal(isNoIndex('<meta content="noindex, nofollow" name="robots">'), true);
   assert.equal(isNoIndex('<!-- <meta name="robots" content="noindex"> -->'), false);
   assert.equal(isNoIndex('<meta name="robots" content="index, follow">'), false);
+
+  // Attribute parsing matches quote pairs strictly, ignores comments and data-* attributes,
+  // and escapes quotes when emitting og:description.
+  const apostropheHtml = [
+    "<!doctype html><head>",
+    "<title>Estate's Codec</title>",
+    '<!-- <meta name="description" content="commented out"> -->',
+    '<meta data-name="description" data-content="fake" name="description" content="Ported from the Kagami estate\'s zke8 codec.">',
+    '<!-- <link rel="canonical" href="https://awktavian.github.io/art/wrong/"> -->',
+    "</head><body></body>",
+  ].join("\n");
+  assert.equal(pageDescription(apostropheHtml), "Ported from the Kagami estate's zke8 codec.");
+  const plan = missingTags({ file: "orb/index.html", source: apostropheHtml, fileSet });
+  assert.ok(
+    plan.lines.includes(
+      '<meta property="og:description" content="Ported from the Kagami estate\'s zke8 codec.">',
+    ),
+    `og:description must not truncate at apostrophe: ${JSON.stringify(plan.lines)}`,
+  );
+  assert.ok(
+    plan.lines.some((line) => line.includes('rel="canonical"')),
+    "commented-out canonical link must not suppress real canonical generation",
+  );
+
+  const singleQuotedHtml =
+    '<title>Demo</title><meta name="description" content=\'He said "hi" & left.\'>';
+  assert.equal(pageDescription(singleQuotedHtml), 'He said "hi" & left.');
+  const escapedPlan = missingTags({ file: "orb/index.html", source: singleQuotedHtml, fileSet });
+  assert.ok(
+    escapedPlan.lines.includes(
+      '<meta property="og:description" content="He said &quot;hi&quot; &amp; left.">',
+    ),
+    `og:description must escape double quotes and bare ampersands: ${JSON.stringify(escapedPlan.lines)}`,
+  );
+});
+
+test("twin-register honors honest-degradation contract when patents mirror checkout is absent", () => {
+  const registerPath = join(REPO, "patent-portfolio", "NEAR-DUPLICATE-TWINS.json");
+  const beforeBytes = readFileSync(registerPath, "utf8");
+  const missingMirror = join(tmpdir(), `missing-patents-mirror-${process.pid}`);
+  const env = { ...process.env, ART_TWIN_MIRROR_REPO: missingMirror };
+
+  const writeRes = spawnSync("node", [join(REPO, "scripts/twin-register.mjs"), "--write"], {
+    cwd: REPO,
+    env,
+    encoding: "utf8",
+  });
+  assert.notEqual(writeRes.status, 0, "--write must refuse when mirror repo is absent");
+  assert.match(writeRes.stderr, /REFUSED --write/);
+  assert.doesNotMatch(writeRes.stderr, /fatal: cannot change to/);
+  assert.equal(readFileSync(registerPath, "utf8"), beforeBytes, "--write refusal must not clobber register");
+
+  const checkRes = spawnSync("node", [join(REPO, "scripts/twin-register.mjs"), "--check"], {
+    cwd: REPO,
+    env,
+    encoding: "utf8",
+  });
+  assert.equal(
+    checkRes.status,
+    0,
+    `--check must grade art legs honestly when mirror is absent:\nstdout=${checkRes.stdout}\nstderr=${checkRes.stderr}`,
+  );
+  assert.match(checkRes.stdout, /UNMEASURED/);
+  assert.doesNotMatch(checkRes.stderr, /fatal: cannot change to/);
+
+  // gradeArtLegs still catches drifted art pins even when mirror is unavailable.
+  const committed = JSON.parse(beforeBytes);
+  const tampered = structuredClone(committed);
+  tampered.pairs[0].art.sha256 = "0".repeat(64);
+  const issues = gradeArtLegs(tampered, committed);
+  assert.ok(issues.length > 0, "gradeArtLegs must reject drifted art sha256");
+});
+
+test("site-quality workflow keys push concurrency by sha and gates all tracked Python scripts and pytest", () => {
+  const workflow = readFileSync(join(REPO, ".github/workflows/site-quality.yml"), "utf8");
+  assert.match(
+    workflow,
+    /group:\s*art-site-quality-\$\{\{\s*github\.event_name == 'push' && github\.sha \|\| github\.ref\s*\}\}/,
+    "main push verdicts must be sha-keyed to prevent concurrency eviction",
+  );
+  assert.match(workflow, /python3 -m py_compile/, "CI must py_compile tracked Python scripts");
+  assert.match(workflow, /python3 -m pytest -q tests\//, "CI must execute full tests/ pytest suite");
 });
 
 test("describe.js makeProvenanceReader rejects Object.prototype keys across has/at/cite", () => {

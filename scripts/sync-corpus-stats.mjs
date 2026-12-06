@@ -94,7 +94,9 @@ function loadRows() {
   }
   const rows = new Map(parsed.filter((r) => r && typeof r.name === "string").map((r) => [r.name, r]));
 
-  const stamps = [...rows.values()].map((r) => r.generated_at).filter((v) => typeof v === "number");
+  const stamps = [...rows.values()]
+    .map((r) => r.generated_at)
+    .filter((v) => typeof v === "number" && Number.isFinite(v));
   if (stamps.length === 0) throw new Error("proof report carries no generated_at — freshness unestablished");
   // Age is RETURNED, not thrown: an unverified corpus outranks a stale file, so
   // the refusal is decided first in run() and the file-level skip only abstains

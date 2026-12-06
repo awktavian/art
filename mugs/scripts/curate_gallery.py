@@ -33,8 +33,32 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-# Add kagami to path
-sys.path.insert(0, str(Path(__file__).parent.parent.parent.parent / "kagami" / "packages"))
+def resolve_kagami_packages() -> Path:
+    """Resolve sibling kagami/packages path safely under relative or absolute invocation."""
+    env_repo = os.environ.get("KAGAMI_REPO")
+    if env_repo:
+        return Path(env_repo).expanduser().resolve() / "packages"
+    return Path(__file__).resolve().parents[3] / "kagami" / "packages"
+
+
+def resolve_safe_dest(images_dir: Path, filename: str) -> Path | None:
+    """Resolve a gallery image filename strictly inside images_dir."""
+    if not filename or "\x00" in filename or "/" in filename or "\\" in filename:
+        return None
+    if filename in {".", ".."}:
+        return None
+    base = images_dir.resolve()
+    candidate = (base / filename).resolve()
+    try:
+        candidate.relative_to(base)
+    except ValueError:
+        return None
+    return candidate
+
+
+_kagami_pkg = resolve_kagami_packages()
+if _kagami_pkg.is_dir() and str(_kagami_pkg) not in sys.path:
+    sys.path.insert(0, str(_kagami_pkg))
 
 logging.basicConfig(
     level=logging.INFO,
@@ -207,8 +231,35 @@ GALLERY = [
 
 async def build_gallery(dry_run: bool = False) -> None:
     """Build the curated gallery."""
-    
-    # Import crawler
+    images_dir = Path(__file__).resolve().parent.parent / "images" / "mugs"
+
+    logger.info("Curated Mug Gallery Builder")
+    logger.info("   Output: %s", images_dir)
+    logger.info("   Items: %d", len(GALLERY))
+    logger.info("   Dry run: %s", dry_run)
+    logger.info("")
+
+    # Group by category for reporting
+    categories: dict[str, list[GalleryItem]] = {}
+    for item in GALLERY:
+        categories.setdefault(item.category, []).append(item)
+
+    logger.info("Collection Overview:")
+    for cat, items in categories.items():
+        logger.info("   %s: %d piece(s)", cat.title(), len(items))
+    logger.info("")
+
+    if dry_run:
+        logger.info("DRY RUN - showing what would be crawled:")
+        for item in GALLERY:
+            if resolve_safe_dest(images_dir, item.filename) is None:
+                raise ValueError(f"unsafe gallery filename: {item.filename!r}")
+            logger.info("   [%s] %s", item.category, item.name)
+            logger.info("       -> %s...", item.product_url[:60])
+            logger.info("       -> %s", item.filename)
+        return
+
+    # Import crawler only when actually crawling (so --dry-run works offline/standalone)
     try:
         from kagami.core.services.shopping.product_crawler import (
             CrawlerConfig,
@@ -217,34 +268,9 @@ async def build_gallery(dry_run: bool = False) -> None:
     except ImportError:
         logger.error("Could not import ProductCrawler - ensure kagami is installed")
         sys.exit(1)
-    
-    images_dir = Path(__file__).parent.parent / "images" / "mugs"
+
     images_dir.mkdir(parents=True, exist_ok=True)
-    
-    logger.info("🎨 Curated Mug Gallery Builder")
-    logger.info(f"   Output: {images_dir}")
-    logger.info(f"   Items: {len(GALLERY)}")
-    logger.info(f"   Dry run: {dry_run}")
-    logger.info("")
-    
-    # Group by category for reporting
-    categories = {}
-    for item in GALLERY:
-        categories.setdefault(item.category, []).append(item)
-    
-    logger.info("📋 Collection Overview:")
-    for cat, items in categories.items():
-        logger.info(f"   {cat.title()}: {len(items)} piece(s)")
-    logger.info("")
-    
-    if dry_run:
-        logger.info("DRY RUN - showing what would be crawled:")
-        for item in GALLERY:
-            logger.info(f"   [{item.category}] {item.name}")
-            logger.info(f"       → {item.product_url[:60]}...")
-            logger.info(f"       → {item.filename}")
-        return
-    
+
     # Initialize crawler
     config = CrawlerConfig(
         use_vlm=True,
@@ -252,17 +278,22 @@ async def build_gallery(dry_run: bool = False) -> None:
         request_delay=3.0,  # Be polite
     )
     crawler = ProductCrawler(config)
-    
-    results = {"success": [], "failed": []}
-    
+
+    results: dict[str, list[str]] = {"success": [], "failed": []}
+
     for item in GALLERY:
-        logger.info(f"🔍 [{item.category.upper()}] {item.name}")
-        logger.info(f"   URL: {item.product_url[:60]}...")
-        
+        logger.info("[%s] %s", item.category.upper(), item.name)
+        logger.info("   URL: %s...", item.product_url[:60])
+
+        existing = resolve_safe_dest(images_dir, item.filename)
+        if existing is None:
+            logger.error("   Refusing unsafe output filename: %r", item.filename)
+            results["failed"].append(item.name)
+            continue
+
         # Check if we already have a good image
-        existing = images_dir / item.filename
         if existing.exists() and existing.stat().st_size > 50000:
-            logger.info(f"   ⏭️  Already have image: {item.filename}")
+            logger.info("   Already have image: %s", item.filename)
             results["success"].append(item.name)
             continue
         
