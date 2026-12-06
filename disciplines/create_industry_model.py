@@ -20,7 +20,6 @@ Date: January 2025
 
 import argparse
 import math
-from datetime import datetime
 from pathlib import Path
 
 DEFAULT_OUTPUT = Path(__file__).resolve().parent / "industry_contraction_model.xlsx"
@@ -280,8 +279,7 @@ def create_model(output_path: str | Path = DEFAULT_OUTPUT):
     # Styles
     header_font = Font(name='Arial', size=11, bold=True, color='FFFFFF')
     header_fill = PatternFill(start_color='1a1a2e', end_color='1a1a2e', fill_type='solid')
-    subheader_fill = PatternFill(start_color='16213e', end_color='16213e', fill_type='solid')
-    
+
     thin_border = Border(
         left=Side(style='thin', color='CCCCCC'),
         right=Side(style='thin', color='CCCCCC'),

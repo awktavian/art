@@ -26,7 +26,6 @@ import os
 import posixpath
 import re
 import subprocess
-import sys
 
 
 # --------------------------------------------------------------------------
@@ -848,7 +847,6 @@ def parse_monster_defs(root, out, led):
 
     so = find_line(root, rel, "def monsterSuborbitElementOrder")
     sq = find_line(root, rel, "def monsterSuborbitSimpleOrder")
-    expr_line = so
     text = " ".join(src[so - 1:so + 1])
     arr = re.search(r"!\[(.*?)\]", text, re.S).group(1)
     orders = [int(x) for x in arr.split(",")]

@@ -280,7 +280,7 @@ async def build_gallery(dry_run: bool = False) -> None:
             results["success"].append(item.name)
         else:
             results["failed"].append(item.name)
-            logger.warning(f"   ⚠️  Could not find verified image")
+            logger.warning("   ⚠️  Could not find verified image")
         
         # Rate limit
         await asyncio.sleep(2)

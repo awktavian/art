@@ -23,7 +23,7 @@ from kagami.core.services.shopping.autonomous_curator import (
     AutonomousConfig,
     AutonomousCurator,
 )
-from kagami.core.services.shopping.gallery_curator import CuratorConfig, GalleryCurator
+from kagami.core.services.shopping.gallery_curator import GalleryCurator
 
 logging.basicConfig(
     level=logging.INFO,
@@ -98,8 +98,6 @@ async def main() -> int:
     curator._get_curator = _patched_get_curator  # type: ignore
 
     # Also patch the LLM used for quality evaluation
-    original_get_llm = curator._get_llm
-
     async def _patched_get_llm():
         return openai_client
 
@@ -107,7 +105,7 @@ async def main() -> int:
 
     logger.info("🚀 Starting Spring 2026 curation for Jill")
     logger.info(f"   Output: {output_dir}")
-    logger.info(f"   LLM: OpenAI gpt-4o")
+    logger.info("   LLM: OpenAI gpt-4o")
 
     result = await curator.curate(
         prompt=prompt,
