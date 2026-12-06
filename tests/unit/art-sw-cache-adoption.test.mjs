@@ -35,6 +35,13 @@
  * fetch (same technique as art-event-channel-hardening.test.mjs), then real
  * fetch events are fired at the registered handler — hostile legs were RED
  * against 3e17827 before the door existed.
+ *
+ * ART-H22 extends the harness with the PUSH channel (the sibling server-payload
+ * adoption surface named in H21's recommendation): weather/sw.js parsed
+ * event.data.json() with no schema/type/length door and passed the payload-derived
+ * url straight to clients.openWindow on click. A notification is state the
+ * activate sweep cannot purge — legacy poisoned notification.data must be
+ * re-validated at the click sink — so this fence carries both doors.
  */
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync } from "node:fs";
@@ -117,14 +124,29 @@ function loadSw(relPath) {
     },
   };
 
+  const notifications = [];
+  const opened = [];
+
   const selfObj = {
     addEventListener: (type, fn) => {
       (listeners[type] ||= []).push(fn);
     },
     location: { origin: ORIGIN, href: ORIGIN + "/" },
-    registration: { scope: ORIGIN + "/" },
     skipWaiting: async () => {},
-    clients: { claim: async () => {}, matchAll: async () => [], openWindow: async () => {} },
+    registration: {
+      scope: ORIGIN + "/",
+      showNotification: async (title, options) => {
+        notifications.push({ title, options });
+      },
+    },
+    clients: {
+      claim: async () => {},
+      matchAll: async () => [],
+      openWindow: async (url) => {
+        opened.push(url);
+        return null;
+      },
+    },
   };
 
   let fetchImpl = async () => makeResponse();
@@ -132,9 +154,10 @@ function loadSw(relPath) {
 
   const context = vm.createContext({
     self: selfObj,
-    // SW code calls bare caches/fetch/URL/console/location; bind them as globals.
+    // SW code calls bare caches/fetch/URL/console/location/clients; bind them as globals.
     location: selfObj.location,
     caches: cachesMock,
+    clients: selfObj.clients,
     fetch: fetchMock,
     URL,
     Headers,
@@ -169,6 +192,8 @@ function loadSw(relPath) {
     addAlls,
     deleted,
     matchTable,
+    notifications,
+    opened,
     fire,
     set fetchImpl(fn) {
       fetchImpl = fn;
@@ -307,6 +332,159 @@ test("weather/sw.js: the real first-party surfaces keep working (pins)", async (
   assert.equal(local.responded, true, "same-origin keeps its offline lane");
 });
 
+// ------------------------------------------------- weather push channel (ART-H22)
+
+function pushData(text) {
+  return {
+    text: () => text,
+    json: () => JSON.parse(text),
+  };
+}
+
+async function firePush(sw, text) {
+  let threw = false;
+  try {
+    await sw.fire("push", { data: text === null ? null : pushData(text) });
+  } catch {
+    threw = true;
+  }
+  return { threw, notifications: sw.notifications };
+}
+
+async function fireClick(sw, data) {
+  let threw = false;
+  const notification = {
+    data,
+    __closed: false,
+    close() {
+      this.__closed = true;
+    },
+  };
+  try {
+    await sw.fire("notificationclick", { notification });
+  } catch {
+    threw = true;
+  }
+  return { threw, opened: sw.opened, closed: notification.__closed };
+}
+
+test("weather push: javascript:-scheme payload url never enters notification data (red before the door)", async () => {
+  const sw = loadSw("weather/sw.js");
+  const { threw, notifications } = await firePush(
+    sw,
+    JSON.stringify({ title: "Storm", body: "b", url: "javascript:alert(1)" }),
+  );
+  assert.equal(threw, false);
+  assert.equal(notifications.length, 1, "a well-formed notification must still show");
+  const adopted = notifications[0].options.data.url;
+  assert.match(adopted, /^https:/, `payload-derived url escaped the door: ${adopted}`);
+  assert.equal(new URL(adopted).origin, ORIGIN);
+});
+
+test("weather push: cross-origin payload url falls back to the registration scope (red before the door)", async () => {
+  const sw = loadSw("weather/sw.js");
+  const { notifications } = await firePush(sw, JSON.stringify({ url: "https://evil.test/phish" }));
+  assert.equal(notifications.length, 1);
+  assert.equal(
+    new URL(notifications[0].options.data.url).origin,
+    ORIGIN,
+    "a push payload chose the deep-link origin",
+  );
+});
+
+test("weather push: non-object payloads are dropped by the schema door (red before the door)", async () => {
+  for (const payload of ["null", "42", '"hello"', "[1,2]"]) {
+    const sw = loadSw("weather/sw.js");
+    const { threw, notifications } = await firePush(sw, payload);
+    assert.equal(threw, false, `push(${payload}) crashed the handler`);
+    assert.equal(notifications.length, 0, `push(${payload}) surfaced a junk notification`);
+  }
+});
+
+test("weather push: malformed JSON is dropped without crashing the handler (red before the door)", async () => {
+  const sw = loadSw("weather/sw.js");
+  const { threw, notifications } = await firePush(sw, "}{ not json");
+  assert.equal(threw, false, "event.data.json() threw outside any guard");
+  assert.equal(notifications.length, 0);
+});
+
+test("weather push: oversized payload is rejected before parse (length door, red before the door)", async () => {
+  const sw = loadSw("weather/sw.js");
+  const { threw, notifications } = await firePush(
+    sw,
+    JSON.stringify({ title: "t".repeat(6000), body: "b", url: "./ok.html" }),
+  );
+  assert.equal(threw, false);
+  assert.equal(notifications.length, 0, "an unbounded payload allocated a notification");
+});
+
+test("weather push: title and body are clamped to the notification envelope (red before the door)", async () => {
+  const sw = loadSw("weather/sw.js");
+  const { notifications } = await firePush(
+    sw,
+    JSON.stringify({ title: "T".repeat(300), body: "B".repeat(900) }), // under the byte cap
+  );
+  assert.equal(notifications.length, 1);
+  assert.ok(notifications[0].title.length <= 120, `title came through ${notifications[0].title.length} long`);
+  assert.ok(
+    notifications[0].options.body.length <= 500,
+    `body came through ${notifications[0].options.body.length} long`,
+  );
+});
+
+test("weather push: a well-formed first-party payload still shows and deep-links in scope (pin)", async () => {
+  const sw = loadSw("weather/sw.js");
+  const { threw, notifications } = await firePush(
+    sw,
+    JSON.stringify({ title: "Storm warning", body: "Rain expected", url: "./alert.html" }),
+  );
+  assert.equal(threw, false);
+  assert.equal(notifications.length, 1, "weather alerts must survive the door");
+  assert.equal(notifications[0].title, "Storm warning");
+  assert.equal(notifications[0].options.body, "Rain expected");
+  assert.equal(notifications[0].options.data.url, ORIGIN + "/alert.html");
+});
+
+test("weather push: absent payload never shows a notification (pin)", async () => {
+  const sw = loadSw("weather/sw.js");
+  const { threw, notifications } = await firePush(sw, null);
+  assert.equal(threw, false);
+  assert.equal(notifications.length, 0);
+});
+
+test("weather notificationclick: legacy poisoned payload url never reaches openWindow (red before the door)", async () => {
+  const sw = loadSw("weather/sw.js");
+  // A notification shown by the pre-door worker still carries attacker-chosen
+  // data.url — the activate sweep cannot purge notification state, so the
+  // click sink must re-validate whatever it finds there.
+  const { threw, opened, closed } = await fireClick(sw, { url: "javascript:alert(1)" });
+  assert.equal(threw, false);
+  assert.equal(closed, true, "the notification should still close");
+  assert.equal(opened.length, 1);
+  assert.match(opened[0], /^https:/, `openWindow received ${opened[0]}`);
+  assert.equal(new URL(opened[0]).origin, ORIGIN);
+});
+
+test("weather notificationclick: legacy foreign-origin url falls back to scope (red before the door)", async () => {
+  const sw = loadSw("weather/sw.js");
+  const { opened } = await fireClick(sw, { url: "https://evil.test/" });
+  assert.equal(opened.length, 1);
+  assert.equal(new URL(opened[0]).origin, ORIGIN, "a stale notification chose the window origin");
+});
+
+test("weather notificationclick: missing notification.data opens the scope without crashing (red before the door)", async () => {
+  const sw = loadSw("weather/sw.js");
+  const { threw, opened } = await fireClick(sw, undefined);
+  assert.equal(threw, false, "data.url read crashed the click handler");
+  assert.deepEqual(opened, [ORIGIN + "/"]);
+});
+
+test("weather notificationclick: first-party url still deep-links (pin)", async () => {
+  const sw = loadSw("weather/sw.js");
+  const { opened } = await fireClick(sw, { url: ORIGIN + "/alert.html" });
+  assert.deepEqual(opened, [ORIGIN + "/alert.html"]);
+});
+
 // ---------------------------------------------------------------- safe exemplars
 
 test("exhale/sw.js: the house door stays intact (GET + origin/font allowlist + ok/basic)", async () => {
@@ -376,6 +554,26 @@ test("cured workers bumped their cache version so poisoned entries are purged", 
   const weather = readFileSync(resolve(REPO, "weather/sw.js"), "utf8");
   assert.match(weather, /weather-static-v3/, "weather cache names must be bumped past the poisoned v2");
   assert.match(weather, /weather-dynamic-v3/);
+});
+
+test("no tracked sw.js parses push payload with the unguarded event.data.json() (standing ban, ART-H22)", () => {
+  for (const rel of discoverSwFiles()) {
+    const src = readFileSync(resolve(REPO, rel), "utf8");
+    assert.ok(!src.includes("event.data.json()"), `${rel}: unguarded push-payload parse reintroduced`);
+  }
+});
+
+test("every sw.js that calls openWindow doors the payload-derived url first (standing fence, ART-H22)", () => {
+  for (const rel of discoverSwFiles()) {
+    const src = readFileSync(resolve(REPO, rel), "utf8");
+    if (!/openWindow\s*\(/.test(src)) continue;
+    assert.ok(
+      !/openWindow\(\s*(?:event\.)?notification\.data\.url\s*\)/.test(src),
+      `${rel}: raw notification payload flows straight into openWindow`,
+    );
+    assert.match(src, /protocol/, `${rel}: openWindow without a scheme door`);
+    assert.match(src, /origin/, `${rel}: openWindow without an origin correlation`);
+  }
 });
 
 async function fireFetch(sw, request) {
