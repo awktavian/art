@@ -49,6 +49,89 @@ const CommerceClient = (() => {
   let _syncQueue = [];
   let _initialized = false;
 
+  // ─── Persisted-row sanitisation ─────────────────────────────
+  // localStorage is the store of record, so its rows are untrusted input:
+  // any other script (or a past bug) can leave junk there. Every read path
+  // rebuilds the clean view — non-empty string ids for hearts, plain-object
+  // orders with a string id and whitelisted string fields, and queue ops
+  // with a known action and scalar-only data — and every write path only
+  // ever persists that clean view.
+  const MAX_HEARTS = 1000;
+  const MAX_ORDERS = 200;
+  const MAX_QUEUE = 100;
+  const ORDER_FIELDS = ['id', 'status', 'updated_at', 'tracking_number', 'carrier'];
+  const QUEUE_ACTIONS = new Set(['wishlist_add', 'wishlist_remove', 'order_update']);
+
+  function _isPlainObject(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function _cleanIdList(value) {
+    if (!Array.isArray(value)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of value) {
+      if (typeof item !== 'string' || item.length === 0 || seen.has(item)) continue;
+      seen.add(item);
+      out.push(item);
+      if (out.length >= MAX_HEARTS) break;
+    }
+    return out;
+  }
+
+  function _cleanOrder(value) {
+    if (!_isPlainObject(value)) return null;
+    if (typeof value.id !== 'string' || value.id.length === 0) return null;
+    const order = { id: value.id };
+    for (const field of ORDER_FIELDS.slice(1)) {
+      if (typeof value[field] === 'string' && value[field].length > 0) order[field] = value[field];
+    }
+    return order;
+  }
+
+  function _cleanOrders(value) {
+    if (!Array.isArray(value)) return [];
+    const out = [];
+    for (const item of value) {
+      const order = _cleanOrder(item);
+      if (order) {
+        out.push(order);
+        if (out.length >= MAX_ORDERS) break;
+      }
+    }
+    return out;
+  }
+
+  function _cleanQueueOp(value) {
+    if (!_isPlainObject(value)) return null;
+    if (typeof value.action !== 'string' || !QUEUE_ACTIONS.has(value.action)) return null;
+    const data = _isPlainObject(value.data) ? value.data : {};
+    const clean = {};
+    for (const [key, fieldValue] of Object.entries(data)) {
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+      if (typeof fieldValue === 'string' || typeof fieldValue === 'number'
+        || typeof fieldValue === 'boolean' || fieldValue === null) {
+        clean[key] = fieldValue;
+      }
+    }
+    const op = { action: value.action, data: clean };
+    if (Number.isFinite(value.queued_at)) op.queued_at = value.queued_at;
+    return op;
+  }
+
+  function _cleanQueue(value) {
+    if (!Array.isArray(value)) return [];
+    const out = [];
+    for (const item of value) {
+      const op = _cleanQueueOp(item);
+      if (op) {
+        out.push(op);
+        if (out.length >= MAX_QUEUE) break;
+      }
+    }
+    return out;
+  }
+
   function _defaultGallery() {
     if (typeof window !== 'undefined' && window.location?.pathname) {
       const seg = window.location.pathname.split('/').filter(Boolean).pop();
@@ -64,21 +147,27 @@ const CommerceClient = (() => {
   }
 
   function _applyLocalOperation(op) {
-    if (!op || !op.action) return;
-    if (op.action === 'wishlist_add') {
-      const id = op.data?.product_id || op.data?.id;
-      if (id) _hearts.add(id);
-    } else if (op.action === 'wishlist_remove') {
-      const id = op.data?.product_id || op.data?.id;
-      if (id) _hearts.delete(id);
-    } else if (op.action === 'order_update') {
-      const orderId = op.data?.order_id;
+    const clean = _cleanQueueOp(op);
+    if (!clean) return;
+    if (clean.action === 'wishlist_add') {
+      const id = clean.data.product_id || clean.data.id;
+      if (typeof id === 'string' && id) _hearts.add(id);
+    } else if (clean.action === 'wishlist_remove') {
+      const id = clean.data.product_id || clean.data.id;
+      if (typeof id === 'string' && id) _hearts.delete(id);
+    } else if (clean.action === 'order_update') {
+      const orderId = clean.data.order_id;
+      if (typeof orderId !== 'string' || !orderId) return;
       const order = _orders.find(o => o.id === orderId);
       if (order) {
-        order.status = op.data.status;
-        order.updated_at = op.data.updated_at || new Date().toISOString();
-        if (op.data.tracking_number) order.tracking_number = op.data.tracking_number;
-        if (op.data.carrier) order.carrier = op.data.carrier;
+        if (typeof clean.data.status === 'string' && clean.data.status) order.status = clean.data.status;
+        if (typeof clean.data.updated_at === 'string' && clean.data.updated_at) {
+          order.updated_at = clean.data.updated_at;
+        } else {
+          order.updated_at = new Date().toISOString();
+        }
+        if (typeof clean.data.tracking_number === 'string' && clean.data.tracking_number) order.tracking_number = clean.data.tracking_number;
+        if (typeof clean.data.carrier === 'string' && clean.data.carrier) order.carrier = clean.data.carrier;
       }
     }
   }
@@ -151,8 +240,8 @@ const CommerceClient = (() => {
       try {
         const state = await _fetchWithTimeout(url);
         if (state && Array.isArray(state.wishlist)) {
-          _hearts = new Set(state.wishlist.map(w => w.product_id).filter(Boolean));
-          _orders = Array.isArray(state.orders) ? state.orders : [];
+          _hearts = new Set(_cleanIdList(state.wishlist.map(w => (_isPlainObject(w) ? w.product_id : null))));
+          _orders = _cleanOrders(state.orders);
           // Preserve offline mutations queued before this sync before flushing them.
           for (const op of _syncQueue) {
             _applyLocalOperation(op);
@@ -191,7 +280,7 @@ const CommerceClient = (() => {
   async function addToWishlist(productData) {
     if (!productData || typeof productData !== 'object') return false;
     const productId = productData.product_id || productData.id;
-    if (!productId) return false;
+    if (typeof productId !== 'string' || !productId) return false;
 
     _hearts.add(productId);
     _saveToLocalStorage();
@@ -211,7 +300,7 @@ const CommerceClient = (() => {
   }
 
   async function removeFromWishlist(productId) {
-    if (!productId) return false;
+    if (typeof productId !== 'string' || !productId) return false;
     _hearts.delete(productId);
     _saveToLocalStorage();
 
@@ -232,7 +321,7 @@ const CommerceClient = (() => {
   async function toggleWishlist(productData) {
     if (!productData || typeof productData !== 'object') return false;
     const productId = productData.product_id || productData.id;
-    if (!productId) return false;
+    if (typeof productId !== 'string' || !productId) return false;
     if (_hearts.has(productId)) {
       await removeFromWishlist(productId);
       return false;
@@ -258,7 +347,7 @@ const CommerceClient = (() => {
     if (_isOnline) {
       try {
         const orders = await _fetchWithTimeout(`${API_BASE}/orders?identity_id=${IDENTITY_ID}`);
-        _orders = orders || [];
+        _orders = _cleanOrders(orders);
         _saveToLocalStorage();
         return _orders;
       } catch (e) {
@@ -272,13 +361,17 @@ const CommerceClient = (() => {
   }
 
   async function updateOrderStatus(orderId, newStatus, options = {}) {
+    // A non-string status (or a non-object options bag) must never reach
+    // the store or the sync queue.
+    if (typeof newStatus !== 'string' || !newStatus) return _orders.find(o => o.id === orderId);
+    if (!_isPlainObject(options)) options = {};
     // Update locally
     const order = _orders.find(o => o.id === orderId);
     if (order) {
       order.status = newStatus;
       order.updated_at = new Date().toISOString();
-      if (options.tracking_number) order.tracking_number = options.tracking_number;
-      if (options.carrier) order.carrier = options.carrier;
+      if (typeof options.tracking_number === 'string' && options.tracking_number) order.tracking_number = options.tracking_number;
+      if (typeof options.carrier === 'string' && options.carrier) order.carrier = options.carrier;
     }
     _saveToLocalStorage();
 
@@ -345,8 +438,8 @@ const CommerceClient = (() => {
         `${API_BASE}/sync/hydrate?identity_id=${IDENTITY_ID}&gallery=${encodeURIComponent(_defaultGallery())}`
       );
       if (data) {
-        _hearts = new Set(Array.isArray(data.hearts) ? data.hearts : []);
-        _orders = Array.isArray(data.orders) ? data.orders : [];
+        _hearts = new Set(_cleanIdList(data.hearts));
+        _orders = _cleanOrders(data.orders);
         _isOnline = true;
         _remoteStatus = 'online';
         _remoteDetail = API_BASE;
@@ -366,16 +459,13 @@ const CommerceClient = (() => {
   function _loadFromLocalStorage() {
     try {
       const heartsRaw = localStorage.getItem(LS_HEARTS_KEY);
-      const parsedHearts = heartsRaw ? JSON.parse(heartsRaw) : [];
-      _hearts = Array.isArray(parsedHearts) ? new Set(parsedHearts) : new Set();
+      _hearts = new Set(_cleanIdList(heartsRaw ? JSON.parse(heartsRaw) : []));
 
       const ordersRaw = localStorage.getItem(LS_ORDERS_KEY);
-      const parsedOrders = ordersRaw ? JSON.parse(ordersRaw) : [];
-      _orders = Array.isArray(parsedOrders) ? parsedOrders : [];
+      _orders = _cleanOrders(ordersRaw ? JSON.parse(ordersRaw) : []);
 
       const queueRaw = localStorage.getItem(LS_SYNC_QUEUE_KEY);
-      const parsedQueue = queueRaw ? JSON.parse(queueRaw) : [];
-      _syncQueue = Array.isArray(parsedQueue) ? parsedQueue : [];
+      _syncQueue = _cleanQueue(queueRaw ? JSON.parse(queueRaw) : []);
     } catch (e) {
       _hearts = new Set();
       _orders = [];
@@ -385,6 +475,12 @@ const CommerceClient = (() => {
   }
 
   function _saveToLocalStorage() {
+    // Persist only the clean view, so a row that was polluted before this
+    // hardening (or that slipped junk in some other way) is rewritten clean
+    // on the next write instead of being re-saved verbatim forever.
+    _hearts = new Set(_cleanIdList([..._hearts]));
+    _orders = _cleanOrders(_orders);
+    _syncQueue = _cleanQueue(_syncQueue);
     try {
       localStorage.setItem(LS_HEARTS_KEY, JSON.stringify([..._hearts]));
       localStorage.setItem(LS_ORDERS_KEY, JSON.stringify(_orders));
@@ -400,8 +496,10 @@ const CommerceClient = (() => {
     // in the local store, which is the store of record. Only queue when there
     // is a configured base that a later sync could actually reach.
     if (!API_BASE) return;
-    op.queued_at = Date.now();
-    _syncQueue.push(op);
+    const clean = _cleanQueueOp(op);
+    if (!clean) return;
+    clean.queued_at = Date.now();
+    _syncQueue.push(clean);
     _saveToLocalStorage();
   }
 
