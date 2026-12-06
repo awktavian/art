@@ -34,15 +34,42 @@ function escapeTurtle(s) {
         .replace(/\r/g, '\\r') + '"';
 }
 
+function isNonEmptyString(value) {
+    return typeof value === 'string' && value.length > 0;
+}
+
+function isPlainObject(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+// Per-field sanitisation of the visited-patents store: a corrupt entry
+// (null / non-object row, or a non-string patentId) is skipped instead
+// of crashing `getVisitedIds` / `exportJourneyAsRDF` or being exported
+// verbatim. A non-string timestamp falls back to an empty string, never
+// a hostile value interpolated into the Turtle output.
+function cleanVisitedPatents(visits) {
+    if (!Array.isArray(visits)) return [];
+    const out = [];
+    for (const entry of visits) {
+        if (!isPlainObject(entry) || !isNonEmptyString(entry.patentId)) continue;
+        out.push({
+            patentId: entry.patentId,
+            at: typeof entry.at === 'string' ? entry.at : '',
+        });
+    }
+    return out;
+}
+
 /**
  * Visitor identity + journey tracker for Agent Data Pod export
  */
 export class VisitorIdentity {
     constructor(options = {}) {
-        this.did = options.did || createEphemeralDid();
+        const opts = isPlainObject(options) ? options : {};
+        this.did = isNonEmptyString(opts.did) ? opts.did : createEphemeralDid();
         this.visitedPatents = []; // { patentId, at: ISO date string }
         this.startedAt = new Date().toISOString();
-        this._solidPodUrl = options.solidPodUrl || null;
+        this._solidPodUrl = isNonEmptyString(opts.solidPodUrl) ? opts.solidPodUrl : null;
     }
 
     /**
@@ -50,7 +77,7 @@ export class VisitorIdentity {
      * @param {string} patentId
      */
     recordVisit(patentId) {
-        if (!patentId) return;
+        if (!isNonEmptyString(patentId)) return;
         const at = new Date().toISOString();
         const existing = this.visitedPatents.find(p => p.patentId === patentId);
         if (existing) existing.at = at;
@@ -61,7 +88,7 @@ export class VisitorIdentity {
      * Get visited patent IDs (e.g. for journey tracker UI)
      */
     getVisitedIds() {
-        return this.visitedPatents.map(p => p.patentId);
+        return cleanVisitedPatents(this.visitedPatents).map(p => p.patentId);
     }
 
     /**
@@ -74,7 +101,12 @@ export class VisitorIdentity {
         const base = typeof window !== 'undefined' && window.location?.origin
             ? window.location.origin
             : 'https://patent-museum.example';
-        const journeyUri = `${base}/journey/${encodeURIComponent(this.did)}`;
+        const did = isNonEmptyString(this.did) ? this.did : 'did:ephemeral:unknown';
+        const startedAt = typeof this.startedAt === 'string' ? this.startedAt : '';
+        const lookup = Array.isArray(patentLookup)
+            ? patentLookup.filter(p => isPlainObject(p))
+            : [];
+        const journeyUri = `${base}/journey/${encodeURIComponent(did)}`;
         const lines = [
             `@prefix agent: <${AGENT_VOCAB}> .`,
             `@prefix dct: <${DCT}> .`,
@@ -82,13 +114,13 @@ export class VisitorIdentity {
             '',
             `<${journeyUri}>`,
             `    a agent:AIAgent ;`,
-            `    dct:identifier ${escapeTurtle(this.did)} ;`,
-            `    dct:created "${this.startedAt}"^^xsd:dateTime .`,
+            `    dct:identifier ${escapeTurtle(did)} ;`,
+            `    dct:created "${startedAt}"^^xsd:dateTime .`,
             ''
         ];
-        this.visitedPatents.forEach((visit, i) => {
-            const patent = patentLookup.find(p => p.id === visit.patentId);
-            const content = patent
+        cleanVisitedPatents(this.visitedPatents).forEach((visit, i) => {
+            const patent = lookup.find(p => p.id === visit.patentId);
+            const content = patent && typeof patent.name === 'string'
                 ? `Visited: ${patent.name} (${visit.patentId}) at ${visit.at}`
                 : `Visited patent ${visit.patentId} at ${visit.at}`;
             const episodeUri = `${journeyUri}#episode-${i}`;
@@ -115,13 +147,19 @@ export class VisitorIdentity {
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
-        a.download = `museum-journey-${this.did.replace(/:/g, '-')}.ttl`;
+        const did = isNonEmptyString(this.did) ? this.did : 'unknown';
+        a.download = `museum-journey-${did.replace(/:/g, '-')}.ttl`;
         a.click();
         URL.revokeObjectURL(url);
     }
 
     /** Optional: set Solid Pod URL for future write-back */
     setSolidPodUrl(url) {
+        if (url === null) {
+            this._solidPodUrl = null;
+            return;
+        }
+        if (!isNonEmptyString(url)) return;
         this._solidPodUrl = url;
     }
 }
