@@ -94,10 +94,27 @@
         return null;
     }
 
+    // === STORAGE HELPERS (ART-H12) START ===
+    // Clean view of a liked-ids row: a polluted row (non-string entries,
+    // empty strings, duplicates) must not inflate the liked count or be
+    // re-saved verbatim. Only non-empty string ids survive, first-seen.
+    function cleanHeartIds(raw) {
+        if (!Array.isArray(raw)) return [];
+        const seen = new Set();
+        const out = [];
+        for (const id of raw) {
+            if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue;
+            seen.add(id);
+            out.push(id);
+        }
+        return out;
+    }
+    // === STORAGE HELPERS END ===
+
     function readHearted() {
         try {
             const parsed = JSON.parse(localStorage.getItem('gs-hearted') || '[]');
-            return Array.isArray(parsed) ? parsed : [];
+            return cleanHeartIds(parsed);
         } catch {
             return [];
         }
@@ -487,7 +504,7 @@
                 setTimeout(() => { btn.style.transform = 'scale(1)'; }, 233);
             }
 
-            localStorage.setItem('gs-hearted', JSON.stringify(hearted));
+            localStorage.setItem('gs-hearted', JSON.stringify(cleanHeartIds(hearted)));
             updateHeartCount();
         });
     }

@@ -207,10 +207,28 @@ function initCardTilt() {
 // HEARTS SYSTEM
 // ═══════════════════════════════════════════════════════════════════════════
 
+// === STORAGE HELPERS (ART-H12) START ===
+// Clean view of a liked-ids row: a polluted row (non-string entries, empty
+// strings, duplicates) must not inflate the liked count or be re-saved
+// verbatim by saveHearts(). Only non-empty string ids survive, in
+// first-seen order.
+function cleanHeartIds(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const id of raw) {
+        if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue;
+        seen.add(id);
+        out.push(id);
+    }
+    return out;
+}
+// === STORAGE HELPERS END ===
+
 function getHearts() {
     try {
         const parsed = JSON.parse(localStorage.getItem(HEARTS_KEY));
-        return Array.isArray(parsed) ? parsed.filter(id => typeof id === 'string') : [];
+        return cleanHeartIds(parsed);
     } catch {
         return [];
     }
@@ -218,7 +236,7 @@ function getHearts() {
 
 function saveHearts(hearts) {
     try {
-        localStorage.setItem(HEARTS_KEY, JSON.stringify(hearts));
+        localStorage.setItem(HEARTS_KEY, JSON.stringify(cleanHeartIds(hearts)));
     } catch {
         // Storage unavailable or quota exceeded
     }

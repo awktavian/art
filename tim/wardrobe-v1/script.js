@@ -500,11 +500,39 @@
 
     const HEARTS_KEY = 'tim_wardrobe_hearts';
 
+    // === STORAGE HELPERS (ART-H12) START ===
+    // Clean view of the wishlist row: one entry per product id, with the
+    // rendered fields typed. A polluted row (duplicate ids, non-object
+    // entries, non-string fields) must not inflate the count or the panel
+    // total, and must not be re-saved verbatim by saveHeartedItems().
+    function cleanHeartedItems(raw) {
+        if (!Array.isArray(raw)) return [];
+        const seen = new Set();
+        const out = [];
+        for (const item of raw) {
+            if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+            if (typeof item.id !== 'string' || item.id.length === 0 || seen.has(item.id)) continue;
+            seen.add(item.id);
+            const str = (v) => (typeof v === 'string' ? v : '');
+            const at = item.heartedAt;
+            out.push({
+                id: item.id,
+                brand: str(item.brand),
+                name: str(item.name),
+                price: str(item.price),
+                image: str(item.image),
+                href: str(item.href),
+                heartedAt: (typeof at === 'number' && Number.isFinite(at) && at >= 0) ? at : 0,
+            });
+        }
+        return out;
+    }
+    // === STORAGE HELPERS END ===
+
     function getHeartedItems() {
         try {
             const parsed = JSON.parse(localStorage.getItem(HEARTS_KEY));
-            if (!Array.isArray(parsed)) return [];
-            return parsed.filter(item => item && typeof item === 'object' && typeof item.id === 'string' && item.id.length > 0);
+            return cleanHeartedItems(parsed);
         } catch {
             return [];
         }
@@ -512,7 +540,7 @@
 
     function saveHeartedItems(items) {
         try {
-            localStorage.setItem(HEARTS_KEY, JSON.stringify(items));
+            localStorage.setItem(HEARTS_KEY, JSON.stringify(cleanHeartedItems(items)));
         } catch {
             // Storage unavailable
         }

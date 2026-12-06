@@ -542,10 +542,28 @@ function initializeParallax() {
 // === Hearts Wishlist System with localStorage ===
 const LIKED_STORAGE_KEY = 'amelie-liked-products';
 
+// === STORAGE HELPERS (ART-H12) START ===
+// Clean view of a liked-ids row: a polluted row (non-string entries, empty
+// strings, duplicates) must not inflate the liked count or be re-saved
+// verbatim by saveLikedItems(). Only non-empty string ids survive, in
+// first-seen order.
+function cleanLikedIds(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const id of raw) {
+        if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue;
+        seen.add(id);
+        out.push(id);
+    }
+    return out;
+}
+// === STORAGE HELPERS END ===
+
 function getLikedItems() {
     try {
         const parsed = JSON.parse(localStorage.getItem(LIKED_STORAGE_KEY));
-        return Array.isArray(parsed) ? parsed.filter(id => typeof id === 'string') : [];
+        return cleanLikedIds(parsed);
     } catch {
         return [];
     }
@@ -553,7 +571,7 @@ function getLikedItems() {
 
 function saveLikedItems(likedIds) {
     try {
-        localStorage.setItem(LIKED_STORAGE_KEY, JSON.stringify(Array.isArray(likedIds) ? likedIds : []));
+        localStorage.setItem(LIKED_STORAGE_KEY, JSON.stringify(cleanLikedIds(likedIds)));
     } catch {
         // Ignore storage errors (private mode / quota exceeded).
     }
