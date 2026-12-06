@@ -23,7 +23,7 @@ import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const AUDITED = new Set([
@@ -98,4 +98,71 @@ test("spark page adopts ?seed= only into inert sinks, never the metadata templat
   assert.ok(m, "metadata template not found");
   assert.ok(!m[1].includes("${seed}"), "raw ?seed= reached the innerHTML template");
   assert.ok(!m[1].includes("${params.get"), "raw query read reached the innerHTML template");
+});
+
+// ═══════════════════════════════════════════════════════════════════════
+// ART-H20 fence upgrade: functional legs. The seed helpers are now exported
+// (shell.js exports parseHash for exactly this reason), so the uint32
+// collapse and the hash read are PROVED by running them — a 10k-char or
+// '__proto__'-shaped hostile seed must collapse into [0, 2^32) — instead of
+// only pinning the source text above.
+// ═══════════════════════════════════════════════════════════════════════
+
+const atlasModule = () =>
+  import(pathToFileURL(resolve(REPO, "patent-portfolio", "demos", "groups", "modules", "atlas.js")).href);
+
+test("atlas.js hashSeedToUint collapses every hostile seed to a uint32 (functional)", async () => {
+  const mod = await atlasModule();
+  assert.equal(typeof mod.hashSeedToUint, "function", "hashSeedToUint is not exported — functional leg cannot run");
+  const hostile = [
+    "x".repeat(10_000),
+    "constructor",
+    "__proto__",
+    "toString",
+    "",
+    "cfsg-atlas",
+    "#seed=../../etc/passwd",
+    "\u0000nul\u0000",
+    "🜁".repeat(512),
+  ];
+  for (const seed of hostile) {
+    const u = mod.hashSeedToUint(seed);
+    assert.ok(
+      Number.isInteger(u) && u >= 0 && u < 2 ** 32,
+      `seed(${JSON.stringify(seed.slice(0, 24))}…) collapsed to ${u}, outside [0, 2^32)`,
+    );
+  }
+  // Determinism: the piece must stay reproducible from its seed.
+  assert.equal(mod.hashSeedToUint("cfsg-atlas"), mod.hashSeedToUint("cfsg-atlas"));
+  // Non-string inputs are String()-coerced by the function itself, never adopted.
+  assert.ok(Number.isInteger(mod.hashSeedToUint(42)) && mod.hashSeedToUint(42) >= 0);
+});
+
+test("atlas.js seedFromLocation reads only a hash seed, and collapses onward (functional)", async () => {
+  const mod = await atlasModule();
+  assert.equal(typeof mod.seedFromLocation, "function", "seedFromLocation is not exported — functional leg cannot run");
+  const prior = Object.getOwnPropertyDescriptor(globalThis, "location");
+  try {
+    // Node reality: no location at all → null (boot uses the default seed).
+    delete globalThis.location;
+    assert.equal(mod.seedFromLocation(), null);
+    // Hash without a seed parameter → null.
+    globalThis.location = { hash: "#panel=atlas" };
+    assert.equal(mod.seedFromLocation(), null);
+    // Hostile seeds come back as strings and collapse to uint32 downstream.
+    for (const poison of ["constructor", "__proto__", "x".repeat(10_000)]) {
+      globalThis.location = { hash: "#seed=" + encodeURIComponent(poison) };
+      const s = mod.seedFromLocation();
+      assert.equal(typeof s, "string", `seedFromLocation returned ${typeof s} for ${poison.slice(0, 16)}`);
+      assert.equal(s, poison);
+      const u = mod.hashSeedToUint(s);
+      assert.ok(Number.isInteger(u) && u >= 0 && u < 2 ** 32, "hostile hash seed escaped the uint32 collapse");
+    }
+    // Percent-decoding is applied, so "#seed=a%20b" yields "a b".
+    globalThis.location = { hash: "#seed=a%20b" };
+    assert.equal(mod.seedFromLocation(), "a b");
+  } finally {
+    if (prior) Object.defineProperty(globalThis, "location", prior);
+    else delete globalThis.location;
+  }
 });

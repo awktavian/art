@@ -9292,7 +9292,7 @@ if ('serviceWorker' in navigator) {
 
         // Listen for sync completion messages from SW
         navigator.serviceWorker.addEventListener('message', (event) => {
-            if (event.data.type === 'SYNC_COMPLETE') {
+            if (event.data && typeof event.data === 'object' && event.data.type === 'SYNC_COMPLETE') {
                 console.log('%c[PWA] Background sync complete', 'color: #4ECB71;');
                 // Optionally refresh weather data
                 if (atmosphere && atmosphere.weather) {

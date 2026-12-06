@@ -396,7 +396,7 @@ async function pngSha(canvas) {
   return sha256Hex(new Uint8Array(await blob.arrayBuffer()));
 }
 
-function hashSeedToUint(seed) {
+export function hashSeedToUint(seed) {
   let h = 0x811c9dc5;
   const s = String(seed);
   for (let i = 0; i < s.length; i += 1) {
@@ -425,7 +425,7 @@ function note(text) {
  * the browser does. A hash seed (`#seed=…`) reproduces any image, per the house
  * convention that every piece is reproducible from its seed.
  */
-function seedFromLocation() {
+export function seedFromLocation() {
   if (typeof location === "undefined" || !location.hash) return null;
   const match = /seed=([^&]+)/.exec(location.hash.slice(1));
   return match ? decodeURIComponent(match[1]) : null;
