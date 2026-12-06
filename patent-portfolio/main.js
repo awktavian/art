@@ -53,6 +53,7 @@ import {
 import { ProximityTriggerManager } from './lib/proximity-triggers.js';
 import { AtmosphereManager } from './lib/atmosphere.js';
 import { createFloatingCard } from './components/floating-card.js';
+import { createAchievementToast, resolveToastAccent } from './lib/achievement-toast.js';
 const CONTEXT_PROMPTS = {
     'P1-001': { action: 'Explore the safety landscape', hint: 'See h(x) ≥ 0 and the barrier' },
     'P1-002': { action: 'Touch a colony node', hint: 'Seven nodes, unanimous consensus' },
@@ -1350,14 +1351,13 @@ class PatentMuseum {
                 else this.soundDesign.playInteraction('success');
             }
 
-            // Visual achievement toast — bottom-right, colony-colored, 233ms fade
-            const COLONY_HEX = {
-                spark: '#FF6B35', forge: '#D4AF37', flow: '#4ECDC4',
-                nexus: '#9B7EBD', beacon: '#F59E0B', grove: '#7EB77F', crystal: '#67D4E4'
-            };
-            const accentColor = COLONY_HEX[colony] || '#67D4E4';
-            const toast = document.createElement('div');
-            toast.className = 'achievement-toast';
+            // Visual achievement toast — bottom-right, colony-colored, 233ms fade.
+            // Event detail is an untrusted DOM channel: the toast content is
+            // built by createAchievementToast (textContent only, allowlisted
+            // label/accent) — never interpolate detail into innerHTML here
+            // (ART-H17: hostile name/patentId executed as HTML).
+            const accentColor = resolveToastAccent(colony);
+            const toast = createAchievementToast(document, { type, patentId, name, colony });
             toast.style.cssText = [
                 'position:fixed',
                 'bottom:24px',
@@ -1376,8 +1376,6 @@ class PatentMuseum {
                 'transition:opacity 233ms ease',
                 'max-width:280px'
             ].join(';');
-            const label = type === 'achievement' ? 'Achievement' : type === 'easter-egg' ? 'Discovery' : 'Milestone';
-            toast.innerHTML = `<div style="font-size:11px;color:${accentColor};margin-bottom:4px;text-transform:uppercase;letter-spacing:.08em">${label}</div><div style="font-weight:600;color:#fff">${name || patentId || 'Unlocked'}</div>`;
             document.body.appendChild(toast);
             // Trigger fade-in on next frame
             requestAnimationFrame(() => { toast.style.opacity = '1'; });
