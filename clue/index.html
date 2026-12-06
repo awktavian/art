@@ -514,6 +514,25 @@
     <script src="../lib/kagami-voices.js"></script>
     <script src="../lib/voice-overlay.js"></script>
     <script>
+        // === STORAGE HELPERS (ART-H13) START ===
+        // Clean view of the secrets row: only the four secrets
+        // recordSecret can mint survive, deduped in first-seen order.
+        // The old inline read kept every string (including "" and
+        // duplicates), so a polluted row inflated secrets_found.
+        function cleanSecretIds(raw) {
+            const KNOWN_SECRETS = ['konami', 'flames', 'wadsworth', 'passages'];
+            if (!Array.isArray(raw)) return [];
+            const seen = new Set();
+            const out = [];
+            for (const id of raw) {
+                if (typeof id !== 'string' || !KNOWN_SECRETS.includes(id) || seen.has(id)) continue;
+                seen.add(id);
+                out.push(id);
+            }
+            return out;
+        }
+        // === STORAGE HELPERS END ===
+
         VoiceOverlay.init({
             project: 'clue',
             tools: [
@@ -641,8 +660,7 @@
                     // Get secrets from localStorage
                     let secrets = [];
                     try {
-                        const parsed = JSON.parse(localStorage.getItem('mansion_secrets') || '[]');
-                        if (Array.isArray(parsed)) secrets = parsed.filter(s => typeof s === 'string');
+                        secrets = cleanSecretIds(JSON.parse(localStorage.getItem('mansion_secrets') || '[]'));
                     } catch {
                         secrets = [];
                     }
