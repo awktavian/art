@@ -1457,7 +1457,23 @@ function countStones(stones) {
 }
 
 self.onmessage = function(e) {
-    const { candidates, stones, gameState, team, numSims, wpTable, batchId } = e.data;
+    const d = e.data;
+    // ART-H20 event-channel door: only a well-formed task frame runs. A
+    // malformed frame still replies (empty, batched) so the pool resolves
+    // honestly instead of hanging, and the sim loops can never be steered
+    // by an oversized numSims or a non-array candidate list.
+    if (!d || typeof d !== 'object' || Array.isArray(d)
+        || !Array.isArray(d.candidates) || d.candidates.length < 1 || d.candidates.length > 4096
+        || !Array.isArray(d.stones) || d.stones.length > 64
+        || !Number.isInteger(d.numSims) || d.numSims < 1 || d.numSims > 5000
+        || !Array.isArray(d.wpTable) || d.wpTable.length !== 17
+        || !d.gameState || typeof d.gameState !== 'object'
+        || !Number.isFinite(d.gameState.scoreDiff) || !Number.isFinite(d.gameState.endsRemaining)
+        || typeof d.team !== 'string') {
+        self.postMessage({ results: [], batchId: (d && typeof d === 'object') ? d.batchId : null });
+        return;
+    }
+    const { candidates, stones, gameState, team, numSims, wpTable, batchId } = d;
     const results = [];
     
     for (const cand of candidates) {
@@ -1601,24 +1617,57 @@ self.onmessage = function(e) {
                 const worker = workers[idx % workers.length];
                 const batchId = idx;
                 
+                // ART-H20 event-channel door: the shot cards interpolate
+                // candidate.name straight into innerHTML (main.js renderShots),
+                // so a result row is adopted only when its candidate identity
+                // (type, name, target coords) matches an object THIS page sent
+                // to the worker. What reaches state is always the first-party
+                // chunk object and every numeric leg is validated — hostile
+                // wire copies, injected fields and non-finite rows never pass.
+                const candidateKey = (c) => (c && typeof c === 'object' && !Array.isArray(c))
+                    ? [c.type, c.name, c.targetX, c.targetY].join('\u0000')
+                    : null;
+                const approved = new Map();
+                for (const c of chunk) {
+                    const k = candidateKey(c);
+                    if (k !== null && !approved.has(k)) approved.set(k, c);
+                }
+
                 const handler = (e) => {
-                    if (e.data.batchId === batchId) {
-                        worker.removeEventListener('message', handler);
-                        allResults.push(...e.data.results);
-                        completed++;
-                        
-                        if (onProgress) {
-                            onProgress({
-                                done: completed,
-                                total: chunks.length,
-                                partial: allResults.sort((a, b) => b.wpDelta - a.wpDelta).slice(0, 5),
-                            });
-                        }
-                        
-                        if (completed === chunks.length) {
-                            allResults.sort((a, b) => b.wpDelta - a.wpDelta);
-                            resolve(allResults);
-                        }
+                    const d = e && e.data;
+                    if (!d || typeof d !== 'object' || d.batchId !== batchId) return;
+                    const rows = Array.isArray(d.results) ? d.results : [];
+                    for (const row of rows) {
+                        if (!row || typeof row !== 'object' || Array.isArray(row)) continue;
+                        const k = candidateKey(row.candidate);
+                        const first = k === null ? undefined : approved.get(k);
+                        if (!first) continue;
+                        if (!Number.isFinite(row.wpDelta) || !Number.isFinite(row.avgWP)
+                            || !Number.isFinite(row.successRate)) continue;
+                        allResults.push({
+                            candidate: first,
+                            wpDelta: row.wpDelta,
+                            avgWP: row.avgWP,
+                            successRate: row.successRate,
+                            stdError: Number.isFinite(row.stdError) ? row.stdError : 0,
+                            numSims: (Number.isInteger(row.numSims) && row.numSims >= 1 && row.numSims <= 5000)
+                                ? row.numSims : numSims,
+                        });
+                    }
+                    worker.removeEventListener('message', handler);
+                    completed++;
+
+                    if (onProgress) {
+                        onProgress({
+                            done: completed,
+                            total: chunks.length,
+                            partial: allResults.sort((a, b) => b.wpDelta - a.wpDelta).slice(0, 5),
+                        });
+                    }
+
+                    if (completed === chunks.length) {
+                        allResults.sort((a, b) => b.wpDelta - a.wpDelta);
+                        resolve(allResults);
                     }
                 };
                 

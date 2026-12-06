@@ -1534,13 +1534,27 @@ class I18n {
     }
 
     /**
+     * Own-key language check (ART-H20, the ART-H18 GLOSSARY precedent).
+     * A bare `this.translations[lang]` probe rides the prototype chain:
+     * translations['constructor'] / ['__proto__'] / ['toString'] are truthy
+     * inherited members, so a poisoned localStorage row (or a crafted
+     * navigator.language) silently became currentLang and the language UI
+     * rendered undefined flags with get() stringifying functions. Only an
+     * OWN property of the translations map is a supported language.
+     */
+    isSupportedLang(lang) {
+        return typeof lang === 'string'
+            && Object.prototype.hasOwnProperty.call(this.translations, lang);
+    }
+
+    /**
      * Detect browser language and set current language
      */
     detectLanguage() {
         const browserLang = navigator.language || navigator.userLanguage || 'en';
         const shortLang = browserLang.split('-')[0].toLowerCase();
 
-        if (this.translations[shortLang]) {
+        if (this.isSupportedLang(shortLang)) {
             this.currentLang = shortLang;
         } else {
             this.currentLang = this.fallbackLang;
@@ -1548,7 +1562,7 @@ class I18n {
 
         // Check for stored preference
         const storedLang = localStorage.getItem('preferredLanguage');
-        if (storedLang && this.translations[storedLang]) {
+        if (storedLang && this.isSupportedLang(storedLang)) {
             this.currentLang = storedLang;
         }
 
@@ -1559,8 +1573,12 @@ class I18n {
      * Get translated string by key
      */
     get(key, params = {}) {
-        let translation = this.translations[this.currentLang]?.[key]
-            || this.translations[this.fallbackLang]?.[key]
+        // Own-key lookups on both sides (ART-H20): even a spoofed
+        // currentLang can only select a real language map.
+        const langMap = this.isSupportedLang(this.currentLang) ? this.translations[this.currentLang] : null;
+        const fallbackMap = this.isSupportedLang(this.fallbackLang) ? this.translations[this.fallbackLang] : null;
+        let translation = (langMap && Object.prototype.hasOwnProperty.call(langMap, key) ? langMap[key] : null)
+            || (fallbackMap && Object.prototype.hasOwnProperty.call(fallbackMap, key) ? fallbackMap[key] : null)
             || key;
 
         Object.keys(params).forEach(param => {
@@ -1574,7 +1592,7 @@ class I18n {
      * Set current language
      */
     setLang(lang) {
-        if (!this.translations[lang]) {
+        if (!this.isSupportedLang(lang)) {
             console.warn(`Language '${lang}' not supported.`);
             return false;
         }
