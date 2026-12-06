@@ -151,12 +151,77 @@ const LS_KEYS = {
 function lsGet(key, fallback = null) {
     try {
         const raw = localStorage.getItem(key);
-        return raw ? JSON.parse(raw) : fallback;
+        if (!raw) return fallback;
+        const parsed = JSON.parse(raw);
+        // Storage rows must be objects or arrays; a primitive row
+        // (string/number/boolean) is pollution, never a value to adopt.
+        if (parsed === null || typeof parsed !== 'object') return fallback;
+        return parsed;
     } catch (_) { return fallback; }
 }
 
 function lsSet(key, value) {
     try { localStorage.setItem(key, JSON.stringify(value)); } catch (_) {}
+}
+
+function isPlainObject(v) {
+    return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function lsGetObject(key, fallback = {}) {
+    const parsed = lsGet(key, fallback);
+    return isPlainObject(parsed) ? parsed : fallback;
+}
+
+/** Parse a raw localStorage row into a plain object; anything else is {}. */
+function parseStoredObject(raw) {
+    if (!raw) return {};
+    try {
+        const parsed = JSON.parse(raw);
+        return isPlainObject(parsed) ? parsed : {};
+    } catch (_) { return {}; }
+}
+
+function puzzleRow(key) {
+    return parseStoredObject(localStorage.getItem(key));
+}
+
+/** Finite integer in [min, max], or fallback for non-numeric input. */
+function finiteInt(v, fallback, min, max) {
+    if (typeof v !== 'number' || !Number.isFinite(v)) return fallback;
+    return Math.min(max, Math.max(min, Math.trunc(v)));
+}
+
+function validTeam(v, fallback) {
+    return v === 'red' || v === 'yellow' ? v : fallback;
+}
+
+/** Whitelist-clean a puzzle-stats row; corrupt fields fall back, never adopt. */
+function cleanPuzzleStats(raw) {
+    const s = isPlainObject(raw) ? raw : {};
+    const ratings = [0, 0, 0, 0, 0, 0];
+    if (Array.isArray(s.ratings)) {
+        for (let i = 0; i < 6; i++) ratings[i] = finiteInt(s.ratings[i], 0, 0, Number.MAX_SAFE_INTEGER);
+    }
+    const history = Array.isArray(s.history)
+        ? s.history.filter(h =>
+            isPlainObject(h) && typeof h.date === 'string' &&
+            Number.isInteger(h.rating) && h.rating >= 0 && h.rating <= 5 &&
+            typeof h.wpDelta === 'number' && Number.isFinite(h.wpDelta)
+        ).slice(0, 30)
+        : [];
+    return {
+        played: finiteInt(s.played, 0, 0, Number.MAX_SAFE_INTEGER),
+        perfect: finiteInt(s.perfect, 0, 0, Number.MAX_SAFE_INTEGER),
+        streak: finiteInt(s.streak, 0, 0, Number.MAX_SAFE_INTEGER),
+        maxStreak: finiteInt(s.maxStreak, 0, 0, Number.MAX_SAFE_INTEGER),
+        lastDate: typeof s.lastDate === 'string' ? s.lastDate : '',
+        skill: finiteInt(s.skill, 1000, 100, 2400),
+        ratings,
+        totalRating: finiteInt(s.totalRating, 0, 0, Number.MAX_SAFE_INTEGER),
+        avgRating: typeof s.avgRating === 'number' && Number.isFinite(s.avgRating) ? s.avgRating : 0,
+        history,
+    };
 }
 
 function saveGameState() {
@@ -173,21 +238,43 @@ function saveGameState() {
 }
 
 function restoreGameState() {
-    const saved = lsGet(LS_KEYS.GAME_STATE);
-    if (!saved || !saved.savedAt) return false;
+    const saved = lsGetObject(LS_KEYS.GAME_STATE, null);
+    if (!saved) return false;
+    // savedAt must be a finite, non-future timestamp: a non-numeric value
+    // makes the age NaN, so the 24h expiry below would never fire.
+    const savedAt = saved.savedAt;
+    if (typeof savedAt !== 'number' || !Number.isFinite(savedAt) || savedAt > Date.now()) return false;
     // Only restore if saved within last 24 hours
-    if (Date.now() - saved.savedAt > 86400000) return false;
-    
-    state.scoreRed = saved.scoreRed || 0;
-    state.scoreYellow = saved.scoreYellow || 0;
-    state.currentEnd = saved.currentEnd || 1;
-    state.hammerTeam = saved.hammerTeam || 'red';
-    state.activeTeam = saved.activeTeam || 'red';
-    state.nextStoneId = saved.nextStoneId || 1;
-    state.stones = (saved.stones || []).map(s => 
-        new E.Stone(s.x, s.y, s.team, `s${state.nextStoneId++}`)
-    );
-    return state.stones.length > 0;
+    if (Date.now() - savedAt > 86400000) return false;
+    if (!Array.isArray(saved.stones)) return false;
+
+    const scoreRed = finiteInt(saved.scoreRed, 0, 0, 999);
+    const scoreYellow = finiteInt(saved.scoreYellow, 0, 0, 999);
+    const currentEnd = finiteInt(saved.currentEnd, 1, 1, C.ENDS_TOTAL);
+    const hammerTeam = validTeam(saved.hammerTeam, 'red');
+    const activeTeam = validTeam(saved.activeTeam, 'red');
+    let nextStoneId = finiteInt(saved.nextStoneId, 1, 1, 1000000);
+
+    const stones = [];
+    for (const s of saved.stones.slice(0, 16)) {
+        if (!isPlainObject(s)) continue;
+        if (typeof s.x !== 'number' || !Number.isFinite(s.x)) continue;
+        if (typeof s.y !== 'number' || !Number.isFinite(s.y)) continue;
+        if (Math.abs(s.x) > C.SHEET_WIDTH / 2 + C.STONE_RADIUS) continue;
+        if (s.y < C.BACK_LINE_Y - C.STONE_RADIUS || s.y > C.HOG_LINE_Y + 3) continue;
+        if (s.team !== 'red' && s.team !== 'yellow') continue;
+        stones.push(new E.Stone(s.x, s.y, s.team, `s${nextStoneId++}`));
+    }
+    if (stones.length === 0) return false;
+
+    state.scoreRed = scoreRed;
+    state.scoreYellow = scoreYellow;
+    state.currentEnd = currentEnd;
+    state.hammerTeam = hammerTeam;
+    state.activeTeam = activeTeam;
+    state.nextStoneId = nextStoneId;
+    state.stones = stones;
+    return true;
 }
 
 function savePreferences() {
@@ -197,13 +284,16 @@ function savePreferences() {
 }
 
 function addRecentGame(game, tourney) {
-    const recent = lsGet(LS_KEYS.RECENT_GAMES, []);
+    const recentRaw = lsGet(LS_KEYS.RECENT_GAMES, []);
+    const recent = Array.isArray(recentRaw) ? recentRaw.filter(isPlainObject).slice(0, 9) : [];
+    const team1 = isPlainObject(game) && isPlainObject(game.team1) ? game.team1 : {};
+    const team2 = isPlainObject(game) && isPlainObject(game.team2) ? game.team2 : {};
     const entry = {
-        team1: game.team1.name,
-        team2: game.team2.name,
-        score1: game.team1.score,
-        score2: game.team2.score,
-        tourney: tourney || '',
+        team1: typeof team1.name === 'string' ? team1.name : '',
+        team2: typeof team2.name === 'string' ? team2.name : '',
+        score1: finiteInt(team1.score, 0, -999, 999),
+        score2: finiteInt(team2.score, 0, -999, 999),
+        tourney: typeof tourney === 'string' ? tourney : '',
         ts: Date.now(),
     };
     recent.unshift(entry);
@@ -3674,8 +3764,8 @@ function init() {
     }
 
     // Restore preferences
-    const prefs = lsGet(LS_KEYS.PREFERENCES, {});
-    if (prefs.activeTeam) {
+    const prefs = lsGetObject(LS_KEYS.PREFERENCES, {});
+    if (prefs.activeTeam === 'red' || prefs.activeTeam === 'yellow') {
         state.activeTeam = prefs.activeTeam;
     }
 
@@ -4726,28 +4816,32 @@ function syncUIFromState() {
 
 /** Progression stat tracking */
 function bumpStat(key) {
-    const stats = lsGet(LS_PREFIX + 'stats', {});
-    stats[key] = (stats[key] || 0) + 1;
+    const stats = lsGetObject(LS_PREFIX + 'stats', {});
+    stats[key] = finiteInt(stats[key], 0, 0, Number.MAX_SAFE_INTEGER) + 1;
     stats.lastActive = Date.now();
-    
+
     // Track streak
     const today = new Date().toISOString().slice(0, 10);
     if (stats.lastDay !== today) {
         const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
         if (stats.lastDay === yesterday) {
-            stats.streak = (stats.streak || 0) + 1;
+            stats.streak = finiteInt(stats.streak, 0, 0, Number.MAX_SAFE_INTEGER) + 1;
         } else {
             stats.streak = 1;
         }
         stats.lastDay = today;
     }
-    
+
     lsSet(LS_PREFIX + 'stats', stats);
     return stats;
 }
 
 function getStats() {
-    return lsGet(LS_PREFIX + 'stats', { positionsAnalyzed: 0, gamesStudied: 0, streak: 0 });
+    const stats = lsGetObject(LS_PREFIX + 'stats', { positionsAnalyzed: 0, gamesStudied: 0, streak: 0 });
+    stats.positionsAnalyzed = finiteInt(stats.positionsAnalyzed, 0, 0, Number.MAX_SAFE_INTEGER);
+    stats.gamesStudied = finiteInt(stats.gamesStudied, 0, 0, Number.MAX_SAFE_INTEGER);
+    stats.streak = finiteInt(stats.streak, 0, 0, Number.MAX_SAFE_INTEGER);
+    return stats;
 }
 
 // Header action event listeners
@@ -5160,14 +5254,12 @@ function initDailyPuzzle() {
     const dateStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
     
     // Check saved state
-    const saved = localStorage.getItem('roboskip_puzzle');
-    let puzzleData;
-    try { puzzleData = saved ? JSON.parse(saved) : null; } catch { puzzleData = null; }
-    
+    const puzzleData = puzzleRow('roboskip_puzzle');
+
     const puzzle = generatePuzzle(dateStr);
     state.puzzle = {
         ...puzzle,
-        solved: puzzleData?.dateStr === dateStr && puzzleData.solved,
+        solved: puzzleData.dateStr === dateStr && puzzleData.solved === true,
         bestShot: null,
         allResults: null,
         playerShot: null,
@@ -5194,7 +5286,7 @@ function initDailyPuzzle() {
     const puzzleNum = Math.floor((Date.now() - new Date('2025-01-01').getTime()) / 86400000);
     
     if (badgeEl) {
-        const pStats = JSON.parse(localStorage.getItem('roboskip_puzzle_stats') || '{}');
+        const pStats = cleanPuzzleStats(puzzleRow('roboskip_puzzle_stats'));
         const streakStr = (pStats.streak > 1) ? ` · ${pStats.streak} 🔥` : '';
         badgeEl.textContent = `Puzzle #${puzzleNum}${streakStr}`;
     }
@@ -5213,12 +5305,14 @@ function initDailyPuzzle() {
     
     if (state.puzzle.solved) {
         // Show previous result so user can re-share
-        const savedStats = JSON.parse(localStorage.getItem('roboskip_puzzle_stats') || '{}');
-        const savedPuzzle = JSON.parse(localStorage.getItem('roboskip_puzzle') || '{}');
-        if (savedPuzzle.rating !== undefined) {
+        const savedStats = cleanPuzzleStats(puzzleRow('roboskip_puzzle_stats'));
+        const savedPuzzle = puzzleRow('roboskip_puzzle');
+        if (Number.isInteger(savedPuzzle.rating) && savedPuzzle.rating >= 0 && savedPuzzle.rating <= 5) {
+            const savedWpDelta = typeof savedPuzzle.playerWpDelta === 'number' && Number.isFinite(savedPuzzle.playerWpDelta)
+                ? savedPuzzle.playerWpDelta : 0;
             setTimeout(() => {
                 showPuzzleResult(
-                    { wpDelta: savedPuzzle.playerWpDelta || 0, successRate: 0 },
+                    { wpDelta: savedWpDelta, successRate: 0 },
                     savedStats,
                     savedPuzzle.rating
                 );
@@ -5321,40 +5415,38 @@ function handlePuzzleShot(candidate) {
     localStorage.setItem('roboskip_puzzle', JSON.stringify(saveData));
     
     // Update stats + skill rating
-    const stats = JSON.parse(localStorage.getItem('roboskip_puzzle_stats') || '{}');
-    stats.played = (stats.played || 0) + 1;
-    if (rating === 5) stats.perfect = (stats.perfect || 0) + 1;
-    
+    const stats = cleanPuzzleStats(puzzleRow('roboskip_puzzle_stats'));
+    stats.played += 1;
+    if (rating === 5) stats.perfect += 1;
+
     // Streak tracking
     const yesterday = new Date();
     yesterday.setDate(yesterday.getDate() - 1);
     const ydStr = `${yesterday.getFullYear()}-${String(yesterday.getMonth() + 1).padStart(2, '0')}-${String(yesterday.getDate()).padStart(2, '0')}`;
     if (stats.lastDate === ydStr) {
-        stats.streak = (stats.streak || 0) + 1;
+        stats.streak += 1;
     } else if (stats.lastDate !== state.puzzle.dateStr) {
         stats.streak = 1;
     }
-    stats.maxStreak = Math.max(stats.maxStreak || 0, stats.streak || 1);
+    stats.maxStreak = Math.max(stats.maxStreak, stats.streak || 1);
     stats.lastDate = state.puzzle.dateStr;
-    
+
     // Skill Rating (Elo-like): starts at 1000, adjusts ±K based on rating
     // K = 32 for new players (<10 games), 20 for experienced
     const K = stats.played < 10 ? 32 : 20;
     const expected = 0.6; // baseline: average player gets rating ~3
     const actual = rating / 5; // 0.0 to 1.0
-    stats.skill = Math.round((stats.skill || 1000) + K * (actual - expected));
+    stats.skill = Math.round(stats.skill + K * (actual - expected));
     stats.skill = Math.max(100, Math.min(2400, stats.skill)); // clamp
-    
+
     // Rating distribution
-    stats.ratings = stats.ratings || [0, 0, 0, 0, 0, 0];
-    stats.ratings[rating] = (stats.ratings[rating] || 0) + 1;
-    
+    stats.ratings[rating] += 1;
+
     // Average rating (rolling)
-    stats.totalRating = (stats.totalRating || 0) + rating;
+    stats.totalRating += rating;
     stats.avgRating = +(stats.totalRating / stats.played).toFixed(1);
-    
-    // Recent history (last 10)
-    stats.history = stats.history || [];
+
+    // Recent history (last 30)
     stats.history.unshift({ date: state.puzzle.dateStr, rating, wpDelta: playerResult.wpDelta });
     if (stats.history.length > 30) stats.history = stats.history.slice(0, 30);
     
@@ -5365,6 +5457,8 @@ function handlePuzzleShot(candidate) {
 }
 
 function showPuzzleResult(playerResult, stats, rating) {
+    if (!Number.isInteger(rating) || rating < 0 || rating > 5) rating = 0;
+    stats = cleanPuzzleStats(stats);
     const resultEl = document.getElementById('puzzle-result');
     const titleEl = document.getElementById('puzzle-result-title');
     const scoreEl = document.getElementById('puzzle-result-score');
@@ -5458,19 +5552,21 @@ function showPuzzleResult(playerResult, stats, rating) {
  * Generate shareable text for the puzzle result (Wordle-style).
  */
 function getPuzzleShareText() {
-    const saved = localStorage.getItem('roboskip_puzzle');
-    if (!saved) return null;
-    const data = JSON.parse(saved);
-    if (!data.solved) return null;
-    
-    const stats = JSON.parse(localStorage.getItem('roboskip_puzzle_stats') || '{}');
+    const data = puzzleRow('roboskip_puzzle');
+    if (data.solved !== true) return null;
+
+    const stats = cleanPuzzleStats(puzzleRow('roboskip_puzzle_stats'));
     const puzzleNum = Math.floor((Date.now() - new Date('2025-01-01').getTime()) / 86400000);
-    const blocks = '🟩'.repeat(data.rating) + '⬜'.repeat(5 - data.rating);
-    const wpStr = `${data.playerWpDelta > 0 ? '+' : ''}${(data.playerWpDelta * 100).toFixed(1)}%`;
-    
+    // The stored rating feeds String.repeat and an array index: only an
+    // integer 0..5 is safe (a huge value builds a huge string, an
+    // out-of-range value prints "undefined").
+    const rating = Number.isInteger(data.rating) && data.rating >= 0 && data.rating <= 5 ? data.rating : 0;
+    const blocks = '🟩'.repeat(rating) + '⬜'.repeat(5 - rating);
+    const wpDelta = typeof data.playerWpDelta === 'number' && Number.isFinite(data.playerWpDelta) ? data.playerWpDelta : 0;
+    const wpStr = `${wpDelta > 0 ? '+' : ''}${(wpDelta * 100).toFixed(1)}%`;
+
     const ratingNames = ['Miss', 'Passable', 'Decent', 'Good Shot', 'Great!', 'Perfect!'];
     const ratingEmoji = ['💨', '🪨', '🤔', '👍', '🥌', '🎯'];
-    const rating = data.rating || 0;
     
     const skill = stats.skill || 1000;
     return [
