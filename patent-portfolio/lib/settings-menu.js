@@ -73,6 +73,12 @@ const DEVICE_PROFILES = {
     }
 };
 
+// Presets the rest of the museum understands (same order adaptQuality uses
+// to walk quality up/down). A persisted preset outside this set is corrupt
+// or hostile — e.g. an HTML string later interpolated into innerHTML — and
+// must fall back to the device default instead of being adopted verbatim.
+const VALID_PRESETS = new Set(['emergency', 'low', 'medium', 'high', 'ultra']);
+
 // ═══════════════════════════════════════════════════════════════════════════
 // SETTINGS MANAGER
 // ═══════════════════════════════════════════════════════════════════════════
@@ -206,29 +212,54 @@ export class SettingsManager {
     // ═══════════════════════════════════════════════════════════════════════
     
     loadSettings() {
+        // Device defaults - high-end desktop should use 'high' not 'medium'
+        const defaultSettings = {
+            postProcessing: true, // Always enable by default on capable devices
+            particles: true,
+            shadows: this.deviceProfile !== DEVICE_PROFILES.mobile &&
+                     this.deviceProfile !== DEVICE_PROFILES.desktop_low,
+            audio: true
+        };
+        // Per-field sanitisation of the persisted row: only a whitelisted
+        // preset string, a boolean adaptive flag, and known boolean settings
+        // keys are adopted. A corrupt or hostile row (a `null` body, an
+        // HTML-string preset, a string `settings` value, `__proto__` /
+        // unknown keys, non-boolean flags) must fall back to defaults per
+        // field instead of crashing setSetting, changing the settings
+        // object's prototype, or injecting markup into the perf overlay.
         try {
             const saved = localStorage.getItem('museum-settings');
-            if (saved) {
-                const parsed = JSON.parse(saved);
-                this.currentPreset = parsed.preset || this.deviceProfile.defaultPreset;
-                this.adaptiveEnabled = parsed.adaptive !== false;
-                this.settings = parsed.settings || {};
+            const parsed = saved ? JSON.parse(saved) : null;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                this.currentPreset = VALID_PRESETS.has(parsed.preset)
+                    ? parsed.preset
+                    : this.deviceProfile.defaultPreset;
+                this.adaptiveEnabled = typeof parsed.adaptive === 'boolean'
+                    ? parsed.adaptive
+                    : true;
+                this.settings = { ...defaultSettings };
+                if (parsed.settings && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings)) {
+                    for (const key of Object.keys(defaultSettings)) {
+                        if (
+                            Object.prototype.hasOwnProperty.call(parsed.settings, key) &&
+                            typeof parsed.settings[key] === 'boolean'
+                        ) {
+                            this.settings[key] = parsed.settings[key];
+                        }
+                    }
+                }
             } else {
-                // Use device defaults - high-end desktop should use 'high' not 'medium'
                 this.currentPreset = this.deviceProfile.defaultPreset;
-                this.settings = {
-                    postProcessing: true, // Always enable by default on capable devices
-                    particles: true,
-                    shadows: this.deviceProfile !== DEVICE_PROFILES.mobile && 
-                             this.deviceProfile !== DEVICE_PROFILES.desktop_low,
-                    audio: true
-                };
+                this.adaptiveEnabled = true;
+                this.settings = defaultSettings;
             }
         } catch (e) {
             console.warn('Failed to load settings:', e);
             this.currentPreset = this.deviceProfile.defaultPreset;
+            this.adaptiveEnabled = true;
+            this.settings = defaultSettings;
         }
-        
+
         console.log(`Settings loaded: preset=${this.currentPreset}, adaptive=${this.adaptiveEnabled}`);
     }
     
@@ -1242,12 +1273,24 @@ export class SettingsManager {
             const stored = localStorage.getItem('kagami-museum');
             if (stored) {
                 const data = JSON.parse(stored);
+                // Validate each field's shape before counting: a corrupt row
+                // (string viewedPatents / visitedWings / totalTimeSeconds, or
+                // a non-object body) must report 0, not character counts or
+                // "NaNh NaNm".
+                if (!data || typeof data !== 'object' || Array.isArray(data)) return;
+                const viewedPatents = Array.isArray(data.viewedPatents) ? data.viewedPatents : [];
+                const visitedWings = (data.visitedWings && typeof data.visitedWings === 'object' && !Array.isArray(data.visitedWings))
+                    ? data.visitedWings
+                    : {};
+                const totalTimeSeconds = (typeof data.totalTimeSeconds === 'number' && Number.isFinite(data.totalTimeSeconds))
+                    ? data.totalTimeSeconds
+                    : 0;
                 const stats = {
-                    patentsViewed: data.viewedPatents?.length || 0,
+                    patentsViewed: viewedPatents.length,
                     totalPatents: 54,
-                    visitedWingCount: Object.values(data.visitedWings || {}).filter(v => v).length,
+                    visitedWingCount: Object.values(visitedWings).filter(v => v).length,
                     totalWings: 8,
-                    totalTime: this.formatDuration(data.totalTimeSeconds || 0)
+                    totalTime: this.formatDuration(totalTimeSeconds)
                 };
                 this.updateJourneyStats(stats);
             }
