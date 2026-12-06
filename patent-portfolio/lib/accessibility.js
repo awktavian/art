@@ -94,12 +94,25 @@ export class AccessibilityManager {
             });
         }
         
-        // Check for stored preferences
+        // Check for stored preferences. Only known boolean keys are adopted:
+        // a corrupt or hostile row (`{"__proto__":…}`, `{"toString":"x"}`,
+        // `{"reducedMotion":"yes"}`) must not change this object's prototype,
+        // shadow inherited lookups, or plant non-boolean flags the render
+        // path then branches on. Unknown and prototype keys are dropped.
         try {
             const stored = localStorage.getItem('museum-accessibility');
             if (stored) {
                 const parsed = JSON.parse(stored);
-                Object.assign(this.settings, parsed);
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                    for (const key of Object.keys(this.settings)) {
+                        if (
+                            Object.prototype.hasOwnProperty.call(parsed, key) &&
+                            typeof parsed[key] === 'boolean'
+                        ) {
+                            this.settings[key] = parsed[key];
+                        }
+                    }
+                }
             }
         } catch (e) {
             // Ignore storage errors
