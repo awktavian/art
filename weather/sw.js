@@ -241,30 +241,100 @@ async function syncWeatherData() {
 // PUSH NOTIFICATIONS (ready for future use)
 // =========================================================================
 
+// ART-H22 — server-payload doors for the push channel (sibling of the ART-H21
+// fetch door). The push payload is attacker-influenced (any holder of a VAPID
+// key for this subscription) and pre-door it flowed unvalidated into two
+// persistent sinks: showNotification (title/body rendered, data.url stored)
+// and, on click, clients.openWindow — a payload could deep-link the click to
+// any origin or a javascript: URL. Door: bounded text read, plain-object
+// schema, clamped strings, and a same-origin http(s) url or fall back to the
+// registration scope. Notification state is NOT purgeable by the activate
+// cache sweep, so the click sink re-validates too — notifications shown by
+// the pre-door worker can still carry a poisoned data.url.
+
+const MAX_PUSH_BYTES = 2048;
+const MAX_PUSH_TITLE = 120;
+const MAX_PUSH_BODY = 500;
+
+/**
+ * Resolve a payload-supplied URL against the registration scope and accept it
+ * only if it lands on the same http(s) origin as the scope. Rejects
+ * javascript:/data: schemes (the window.open class) and foreign origins
+ * outright; returns null so callers fall back to the scope.
+ */
+function payloadScopeUrl(value) {
+    if (typeof value !== 'string' || value.length === 0) {
+        return null;
+    }
+    let url;
+    try {
+        url = new URL(value, self.registration.scope);
+    } catch (e) {
+        return null;
+    }
+    if (!url.protocol.startsWith('http')) {
+        return null;
+    }
+    if (url.origin !== new URL(self.registration.scope).origin) {
+        return null;
+    }
+    return url.href;
+}
+
 self.addEventListener('push', (event) => {
     if (!event.data) return;
 
-    const data = event.data.json();
-    const options = {
-        body: data.body || 'Weather update available',
-        icon: new URL('./favicon.svg', self.registration.scope).href,
-        badge: new URL('./favicon.svg', self.registration.scope).href,
-        vibrate: [100, 50, 100],
-        data: {
-            url: data.url ? new URL(data.url, self.registration.scope).href : self.registration.scope
+    event.waitUntil((async () => {
+        // Length door before parse: json() on an unbounded body is an
+        // unbounded allocation, and text() is what lets us gate on size.
+        const text = event.data.text();
+        if (typeof text !== 'string' || text.length > MAX_PUSH_BYTES) {
+            return;
         }
-    };
 
-    event.waitUntil(
-        self.registration.showNotification(data.title || 'Weather', options)
-    );
+        // Schema door: a plain object only. Malformed JSON, null, numbers,
+        // strings and arrays never surface a notification.
+        let data;
+        try {
+            data = JSON.parse(text);
+        } catch (e) {
+            return;
+        }
+        if (data === null || typeof data !== 'object' || Array.isArray(data)) {
+            return;
+        }
+
+        const title = (typeof data.title === 'string' && data.title)
+            ? data.title.slice(0, MAX_PUSH_TITLE)
+            : 'Weather';
+        const body = (typeof data.body === 'string' && data.body)
+            ? data.body.slice(0, MAX_PUSH_BODY)
+            : 'Weather update available';
+
+        await self.registration.showNotification(title, {
+            body,
+            icon: new URL('./favicon.svg', self.registration.scope).href,
+            badge: new URL('./favicon.svg', self.registration.scope).href,
+            vibrate: [100, 50, 100],
+            data: {
+                url: payloadScopeUrl(data.url) || self.registration.scope
+            }
+        });
+    })());
 });
 
 self.addEventListener('notificationclick', (event) => {
     event.notification.close();
-    event.waitUntil(
-        clients.openWindow(event.notification.data.url)
-    );
+    event.waitUntil((async () => {
+        // Re-validate at the sink (ART-H22): notification.data was written by
+        // whichever worker version showed it, so legacy poison can arrive
+        // here even after the push door landed.
+        const stored = event.notification.data;
+        const url = (stored && typeof stored === 'object')
+            ? payloadScopeUrl(stored.url)
+            : null;
+        await clients.openWindow(url || self.registration.scope);
+    })());
 });
 
 console.log('[SW] Service worker loaded');
