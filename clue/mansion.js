@@ -57,10 +57,29 @@ function readVisits() {
     }
 }
 
+// === STORAGE HELPERS (ART-H13) START ===
+// Clean view of the secrets row: only the four secrets recordSecret can
+// mint survive, deduped in first-seen order. The old read kept every
+// string (including "" and duplicates), so a polluted row inflated the
+// "N secrets found" counter and was re-saved verbatim forever.
+function cleanSecretIds(raw) {
+    const KNOWN_SECRETS = ['konami', 'flames', 'wadsworth', 'passages'];
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const id of raw) {
+        if (typeof id !== 'string' || !KNOWN_SECRETS.includes(id) || seen.has(id)) continue;
+        seen.add(id);
+        out.push(id);
+    }
+    return out;
+}
+// === STORAGE HELPERS END ===
+
 function readSecrets() {
     try {
         const parsed = JSON.parse(localStorage.getItem('mansion_secrets') || '[]');
-        return Array.isArray(parsed) ? parsed.filter(item => typeof item === 'string') : [];
+        return cleanSecretIds(parsed);
     } catch {
         return [];
     }
@@ -712,7 +731,7 @@ function activatePassages() {
 function recordSecret(key) {
     if (!state.secretsFound.includes(key)) {
         state.secretsFound.push(key);
-        safeWriteStorage('mansion_secrets', JSON.stringify(state.secretsFound));
+        safeWriteStorage('mansion_secrets', JSON.stringify(cleanSecretIds(state.secretsFound)));
     }
 }
 

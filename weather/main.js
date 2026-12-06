@@ -21,6 +21,18 @@
 
 'use strict';
 
+// === STORAGE HELPERS (ART-H13) START ===
+// Clean view of a unit-pref row: only the two units the toggle buttons can
+// mint ('C' / 'F') survive. The old reads adopted any string verbatim, so
+// a polluted row rendered as "21°bogus", became UnitToggle.currentUnit,
+// was written straight back, and was dispatched as unitChanged — with no
+// button active. Junk falls back to 'C' (or the caller's valid fallback).
+function cleanUnitPref(raw, fallback) {
+    if (raw === 'C' || raw === 'F') return raw;
+    return (fallback === 'C' || fallback === 'F') ? fallback : 'C';
+}
+// === STORAGE HELPERS END ===
+
 // ============================================================================
 // WIDGET MODE DETECTION — Watches, Glasses, Widgets
 // ============================================================================
@@ -1252,7 +1264,7 @@ class WeatherAtmosphere {
         
         if (tempEl && this.temperature != null) {
             // Get current unit preference
-            const unitPref = localStorage.getItem('weatherUnit') || 'C';
+            const unitPref = cleanUnitPref(localStorage.getItem('weatherUnit'));
             const temp = unitPref === 'F' ? Math.round(this.temperature * 9/5 + 32) : Math.round(this.temperature);
             tempEl.textContent = `${temp}°${unitPref}`;
         }
@@ -9168,7 +9180,7 @@ class UnitToggle {
     constructor() {
         this.container = document.getElementById('unit-toggle');
         this.buttons = this.container?.querySelectorAll('.unit-btn');
-        this.currentUnit = localStorage.getItem('tempUnit') || 'C';
+        this.currentUnit = cleanUnitPref(localStorage.getItem('tempUnit'));
         
         if (this.container) {
             this.init();
@@ -9189,22 +9201,22 @@ class UnitToggle {
     }
     
     setUnit(unit, notify = true) {
-        this.currentUnit = unit;
-        localStorage.setItem('tempUnit', unit);
+        this.currentUnit = cleanUnitPref(unit);
+        localStorage.setItem('tempUnit', this.currentUnit);
         
         // Update button states
         this.buttons.forEach(btn => {
-            btn.classList.toggle('active', btn.dataset.unit === unit);
+            btn.classList.toggle('active', btn.dataset.unit === this.currentUnit);
         });
-        
+
         // Dispatch event for other components
         if (notify) {
-            window.dispatchEvent(new CustomEvent('unitChanged', { 
-                detail: { unit } 
+            window.dispatchEvent(new CustomEvent('unitChanged', {
+                detail: { unit: this.currentUnit }
             }));
-            
+
             // Show feedback
-            const label = unit === 'C' ? 'Celsius' : 'Fahrenheit';
+            const label = this.currentUnit === 'C' ? 'Celsius' : 'Fahrenheit';
             console.log(`🌡️ Temperature unit: ${label}`);
         }
     }
