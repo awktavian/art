@@ -237,7 +237,27 @@ export class JourneyTracker {
     
     _doSave() {
         try {
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(this.state));
+            // Sanitise at the store boundary as well as at the write
+            // methods: a caller that assigns this.state directly must not
+            // be able to put hostile bytes (non-string ids, non-finite
+            // numbers, unknown keys, prototype keys) in the store. Only
+            // the per-field sanitised copy — the same whitelist load()
+            // enforces on the way back in — is ever persisted. The
+            // in-memory state is left untouched, matching the
+            // settings-menu saveSettings boundary.
+            const defaults = getDefaultState();
+            const sanitised = sanitizeState(this.state, defaults) || defaults;
+            const cs = isPlainObject(this.state?.currentSession)
+                ? this.state.currentSession
+                : defaults.currentSession;
+            sanitised.currentSession = {
+                start: finiteNumber(cs.start, defaults.currentSession.start),
+                path: stringArray(cs.path, defaults.currentSession.path)
+                    .slice(0, MAX_PATH_LENGTH),
+                patentsViewed: finiteNumber(cs.patentsViewed, 0),
+                secretsFound: finiteNumber(cs.secretsFound, 0),
+            };
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitised));
             this._lastSaveTime = Date.now();
         } catch (err) {
             console.warn('Journey tracker: failed to save state', err);
@@ -270,7 +290,16 @@ export class JourneyTracker {
      */
     updatePosition(camera) {
         if (!camera) return;
-        
+
+        // Refuse non-finite / non-numeric coordinates: a NaN, Infinity or
+        // string component must neither enter the live state nor reach the
+        // store via save(). A missing position/rotation is likewise ignored.
+        const pos = camera.position;
+        const rot = camera.rotation;
+        if (!pos || !rot) return;
+        const coords = [pos.x, pos.y, pos.z, rot.x, rot.y];
+        if (!coords.every((v) => typeof v === 'number' && Number.isFinite(v))) return;
+
         this.state.currentPosition = {
             x: Math.round(camera.position.x * 100) / 100,
             y: Math.round(camera.position.y * 100) / 100,
@@ -363,7 +392,10 @@ export class JourneyTracker {
      * Record viewing a patent
      */
     viewPatent(patentId) {
-        if (!patentId) return;
+        // Only a non-empty string id may be adopted: a number, object or
+        // array would later crash getWingProgress (id.match) and be
+        // persisted verbatim.
+        if (typeof patentId !== 'string' || !patentId) return;
         
         if (!this.state.viewedPatents.includes(patentId)) {
             this.state.viewedPatents.push(patentId);
@@ -385,7 +417,8 @@ export class JourneyTracker {
      * Record discovering a secret
      */
     discoverSecret(secretId) {
-        if (!secretId) return;
+        // Only a non-empty string id may be adopted (see viewPatent).
+        if (typeof secretId !== 'string' || !secretId) return;
         
         if (!this.state.discoveredSecrets.includes(secretId)) {
             this.state.discoveredSecrets.push(secretId);
@@ -408,7 +441,13 @@ export class JourneyTracker {
      * Record an interaction
      */
     recordInteraction(type) {
-        if (this.state.interactions[type] !== undefined) {
+        // Only known interaction keys may be counted: the old
+        // `!== undefined` check let `__proto__` / `constructor` through
+        // (both resolve on the prototype chain) and counted them.
+        if (
+            typeof type === 'string' &&
+            Object.prototype.hasOwnProperty.call(this.state.interactions, type)
+        ) {
             this.state.interactions[type]++;
         }
         this._updatePreferences();

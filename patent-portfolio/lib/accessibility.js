@@ -19,16 +19,23 @@
 // ACCESSIBILITY MANAGER
 // ═══════════════════════════════════════════════════════════════════════════
 
+// The only keys the museum understands, with their defaults. Both the read
+// path (detectPreferences) and the write path (savePreferences) whitelist
+// against this table: unknown keys, prototype keys (`__proto__`,
+// `constructor`, …) and non-boolean values are dropped, never adopted or
+// persisted.
+const DEFAULT_SETTINGS = {
+    highContrast: false,
+    reducedMotion: false,
+    largeText: false,
+    screenReaderMode: false,
+    keyboardOnly: false,
+    voiceNavigation: false
+};
+
 export class AccessibilityManager {
     constructor() {
-        this.settings = {
-            highContrast: false,
-            reducedMotion: false,
-            largeText: false,
-            screenReaderMode: false,
-            keyboardOnly: false,
-            voiceNavigation: false
-        };
+        this.settings = { ...DEFAULT_SETTINGS };
         
         // DOM elements
         this.announcerElement = null;
@@ -120,8 +127,22 @@ export class AccessibilityManager {
     }
     
     savePreferences() {
+        // Sanitise at the store boundary as well as at the read path: a
+        // caller that assigns this.settings directly must not be able to
+        // put unknown keys, prototype keys, or non-boolean flags in the
+        // store. Only known boolean keys are ever persisted — the same
+        // whitelist detectPreferences() enforces on the way back in.
+        const settings = {};
+        for (const key of Object.keys(this.settings || {})) {
+            if (
+                Object.prototype.hasOwnProperty.call(DEFAULT_SETTINGS, key) &&
+                typeof this.settings[key] === 'boolean'
+            ) {
+                settings[key] = this.settings[key];
+            }
+        }
         try {
-            localStorage.setItem('museum-accessibility', JSON.stringify(this.settings));
+            localStorage.setItem('museum-accessibility', JSON.stringify(settings));
         } catch (e) {
             // Ignore storage errors
         }
