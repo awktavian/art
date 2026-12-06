@@ -7,8 +7,8 @@
  * h(x) >= 0
  */
 
-const STATIC_CACHE = 'weather-static-v2';
-const DYNAMIC_CACHE = 'weather-dynamic-v2';
+const STATIC_CACHE = 'weather-static-v3';
+const DYNAMIC_CACHE = 'weather-dynamic-v3';
 
 // Static assets to cache immediately
 const STATIC_ASSETS = [
@@ -28,6 +28,16 @@ const STATIC_PATHS = new Set(
 const EXTERNAL_ASSETS = [
     'https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;1,400&family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap'
 ];
+
+// First-party correlation for the fetch channel (ART-H21). The pre-door test
+// `hostname.includes('cdn'|'fonts'|'gstatic')` was satisfied by ANY attacker
+// hostname CONTAINING those substrings (cdn.evil.test), and the catch-all
+// staleWhileRevalidate adopted every other cross-origin ok body into
+// weather-dynamic-*. Only these enumerated hosts — the ones the page actually
+// requests (censused from index.html/main.js) — may be intercepted; any other
+// foreign origin passes straight to the browser and is never adopted.
+const API_HOSTS = new Set(['api.open-meteo.com', 'ipapi.co']);
+const TRUSTED_CDN_HOSTS = new Set(['cdnjs.cloudflare.com', 'fonts.googleapis.com', 'fonts.gstatic.com']);
 
 // =========================================================================
 // INSTALL - Cache static assets
@@ -102,16 +112,15 @@ self.addEventListener('fetch', (event) => {
     }
 
     // Weather API calls - network first, cache fallback
-    if (url.hostname === 'api.open-meteo.com' ||
-        url.hostname === 'ipapi.co') {
+    if (API_HOSTS.has(url.hostname)) {
         event.respondWith(networkFirst(request));
         return;
     }
 
-    // CDN resources (Three.js, fonts) - cache first
-    if (url.hostname.includes('cdn') ||
-        url.hostname.includes('fonts') ||
-        url.hostname.includes('gstatic')) {
+    // CDN resources (Three.js, fonts) - cache first. Exact hosts only:
+    // the old substring test handed a cache-first lane to any hostname
+    // that merely CONTAINED 'cdn' or 'fonts' (ART-H21).
+    if (TRUSTED_CDN_HOSTS.has(url.hostname)) {
         event.respondWith(cacheFirst(request));
         return;
     }
@@ -122,7 +131,12 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    // Everything else - stale while revalidate
+    // Everything else, same-origin only - stale while revalidate.
+    // Foreign origins beyond the enumerated hosts are never intercepted
+    // and never adopted (ART-H21 door; the old catch-all cached them).
+    if (url.origin !== self.location.origin) {
+        return;
+    }
     event.respondWith(staleWhileRevalidate(request));
 });
 
