@@ -244,10 +244,26 @@ class KagamiGallery {
         });
     }
 
+    // Clean view of the liked-ids store: a polluted row (non-string,
+    // empty-string, or duplicate entries) must not inflate the liked
+    // count or be re-saved verbatim by toggleHeart(). Only non-empty
+    // string ids survive, in first-seen order.
+    cleanLikedIds(ids) {
+        if (!Array.isArray(ids)) return [];
+        const seen = new Set();
+        const out = [];
+        for (const id of ids) {
+            if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue;
+            seen.add(id);
+            out.push(id);
+        }
+        return out;
+    }
+
     getLikedItems() {
         try {
             const parsed = JSON.parse(localStorage.getItem(this.config.storageKey));
-            return Array.isArray(parsed) ? parsed : [];
+            return this.cleanLikedIds(parsed);
         } catch {
             return [];
         }
@@ -255,7 +271,7 @@ class KagamiGallery {
 
     saveLikedItems(likedIds) {
         try {
-            localStorage.setItem(this.config.storageKey, JSON.stringify(likedIds));
+            localStorage.setItem(this.config.storageKey, JSON.stringify(this.cleanLikedIds(likedIds)));
         } catch (error) {
             console.warn('Could not save liked items:', error);
         }
