@@ -26,16 +26,32 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import platform
+import struct
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DEMOS = HERE.parent
 OUT = HERE / "estate-seed-vectors.json"
-DEFAULT_REPO = Path("/Users/schizodactyl/projects/kagami")
+
+
+def default_kagami_repo() -> Path:
+    """Resolve the default sibling kagami checkout without hardcoding a user path."""
+    env_repo = os.environ.get("KAGAMI_REPO")
+    if env_repo:
+        return Path(env_repo).expanduser().resolve()
+    sibling = HERE.parents[4] / "kagami"
+    if (sibling / "packages").is_dir():
+        return sibling
+    return Path.home() / "projects" / "kagami"
+
+
+DEFAULT_REPO = default_kagami_repo()
 
 SEED = "e8-omnibus-1102"
 
@@ -44,21 +60,43 @@ def load_stream(repo: Path):
     pkg = repo / "packages"
     if not pkg.is_dir():
         raise SystemExit(f"no kagami packages dir at {pkg} -- pass --repo or run where the checkout lives")
-    sys.path.insert(0, str(pkg))
+    if str(pkg) not in sys.path:
+        sys.path.insert(0, str(pkg))
     from kagami.core.omni.prng import SeededWordStream, _canonical_seed_bytes  # noqa: PLC0415
     return SeededWordStream, _canonical_seed_bytes
 
 
 def head_of(repo: Path) -> str:
     try:
-        return subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
-                              capture_output=True, text=True, timeout=20).stdout.strip() or "unknown"
+        proc = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return "unknown"
+        return proc.stdout.strip() or "unknown"
     except Exception as exc:  # noqa: BLE001 - provenance, not correctness
         return f"error:{type(exc).__name__}"
 
 
+def _atomic_write_text(path: Path, content: str) -> None:
+    path = path.expanduser().resolve()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.replace(tmp_path, path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def bits(x: float) -> str:
-    import struct
     return struct.pack(">d", x).hex()
 
 
@@ -121,7 +159,6 @@ def main() -> int:
 
     s = S(SEED)
     doc["random12"] = []
-    s = S(SEED)
     for _ in range(12):
         r = s.random()
         doc["random12"].append({"repr": repr(r), "bits": bits(r)})
@@ -169,9 +206,10 @@ def main() -> int:
         "sample_negative": refusal(S(SEED).sample, [1, 2], -1),
     }
 
-    print(json.dumps(doc, indent=2, sort_keys=True))
+    rendered = json.dumps(doc, indent=2, sort_keys=True)
+    print(rendered)
     if not args.to_stdout:
-        OUT.write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n")
+        _atomic_write_text(OUT, rendered + "\n")
         print(f"\n# wrote {OUT} ({OUT.stat().st_size} bytes)", file=sys.stderr)
     return 0
 

@@ -160,20 +160,31 @@ function readTracked(file) {
   return readFileSync(resolve(root, file), "utf8");
 }
 
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function stripHtmlComments(source) {
+  return source.replace(/<!--[\s\S]*?-->/g, "");
+}
+
 function metaContentOf(source, name) {
-  const namePattern = new RegExp(`(?:name|property)=["']${name}["']`, "i");
-  for (const tag of source.match(/<meta\b[\s\S]*?(?:\/>|>)/gi) ?? []) {
+  const namePattern = new RegExp(
+    `(?:^|\\s)(?:name|property)\\s*=\\s*(["'])${escapeRegExp(name)}\\1`,
+    "i",
+  );
+  for (const tag of stripHtmlComments(source).match(/<meta\b[\s\S]*?(?:\/>|>)/gi) ?? []) {
     if (!namePattern.test(tag)) continue;
-    const content = tag.match(/content=(["'])([\s\S]*?)\1/i)?.[2];
+    const content = tag.match(/(?:^|\s)content\s*=\s*(["'])([\s\S]*?)\1/i)?.[2];
     if (content !== undefined) return content;
   }
   return null;
 }
 function canonicalHrefOf(source) {
-  const link = (source.match(/<link\b[\s\S]*?(?:\/>|>)/gi) ?? []).find((tag) =>
-    /\brel=["']canonical["']/i.test(tag),
+  const link = (stripHtmlComments(source).match(/<link\b[\s\S]*?(?:\/>|>)/gi) ?? []).find((tag) =>
+    /(?:^|\s)rel\s*=\s*(["'])canonical\1/i.test(tag),
   );
-  return link ? (link.match(/href=["']([^"']*)["']/i)?.[1] ?? "") : null;
+  return link ? (link.match(/(?:^|\s)href\s*=\s*(["'])([\s\S]*?)\1/i)?.[2] ?? "") : null;
 }
 
 function verifyDiscoveryMetadata(file, source) {
@@ -558,7 +569,7 @@ for (const file of serviceWorkerFiles) {
 {
   const { runCorpusGate } = await import("./corpus-stats-state.mjs");
   const gate = runCorpusGate({
-    script: new URL("./sync-corpus-stats.mjs", import.meta.url).pathname,
+    script: fileURLToPath(new URL("./sync-corpus-stats.mjs", import.meta.url)),
   });
   if (gate.failure) failures.push(gate.failure);
 }

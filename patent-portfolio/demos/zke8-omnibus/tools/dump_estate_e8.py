@@ -5,21 +5,49 @@ one JSON file. No builds, no writes into any repository.
 
 Usage: python3 dump_estate_e8.py OUT.json
 """
+from __future__ import annotations
+
+import argparse
 import json
+import os
 import sys
-
-import numpy as np
-import torch
-
-from kagami_math.dimensions import generate_e8_roots
-from kagami_math.e8_lattice_quantizer import nearest_e8
-from kagami_math.e8_lattice_protocol import E8LatticeResidualConfig, ResidualE8LatticeVQ
-from kagami.core.digest.e8_period_codec import E8PeriodCodec
+import tempfile
+from pathlib import Path
+from typing import Any
 
 SEED = 20261102
 N = 512
 
-def main(out_path: str) -> int:
+
+def _atomic_write_json(out_path: Path, body: dict[str, Any]) -> None:
+    out_path = out_path.expanduser().resolve()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=str(out_path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(body, fh)
+        os.replace(tmp_path, out_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Dump the estate's E8 outputs as JSON for browser-port comparison."
+    )
+    parser.add_argument("out_path", type=Path, help="Output JSON file path.")
+    return parser
+
+
+def main(out_path: str | Path) -> int:
+    import numpy as np
+    import torch
+    from kagami.core.digest.e8_period_codec import E8PeriodCodec
+    from kagami_math.dimensions import generate_e8_roots
+    from kagami_math.e8_lattice_protocol import E8LatticeResidualConfig, ResidualE8LatticeVQ
+    from kagami_math.e8_lattice_quantizer import nearest_e8
     roots = generate_e8_roots().to(torch.float64)
     codec = E8PeriodCodec()
 
@@ -92,11 +120,15 @@ def main(out_path: str) -> int:
             "residual_threshold": float(E8LatticeResidualConfig().residual_threshold),
         },
     }
-    with open(out_path, "w") as fh:
-        json.dump(body, fh)
+    _atomic_write_json(Path(out_path), body)
     print(f"wrote {out_path}: {len(vecs)} vectors, ladder levels={levels}")
     return 0
 
 
+def cli(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    return main(args.out_path)
+
+
 if __name__ == "__main__":
-    sys.exit(main(sys.argv[1]))
+    sys.exit(cli())

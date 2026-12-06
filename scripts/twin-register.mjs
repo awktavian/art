@@ -25,11 +25,13 @@
 import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   readText,
   fileStats,
+  bodyOf,
+  sliceStats,
   bodyPair,
   divergence,
   headerMarkers,
@@ -42,9 +44,14 @@ const MIRROR_REPO =
 
 /** git plumbing used instead of the object db's word: always read the ref, never assume it. */
 function git(cwd, args) {
-  return execFileSync("git", ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+  if (!existsSync(cwd)) throw new Error(`missing repo: ${cwd}`);
+  return execFileSync("git", ["-C", cwd, ...args], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+  }).trim();
 }
 function liveTip(repo) {
+  if (!existsSync(repo)) return null;
   try {
     const out = git(repo, ["ls-remote", "origin", "refs/heads/main"]);
     const sha = out.split("\t")[0];
@@ -60,10 +67,12 @@ function liveTip(repo) {
   }
 }
 function show(repo, ref, path) {
+  if (!ref || !existsSync(repo)) return null;
   try {
     return execFileSync("git", ["-C", repo, "show", `${ref}:${path}`], {
       encoding: "utf8",
       maxBuffer: 64 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "ignore"],
     });
   } catch {
     return null;
@@ -72,7 +81,7 @@ function show(repo, ref, path) {
 
 /** Does the named ref carry this path? true/false measured, null when the question is unaskable. */
 function treePresence(repo, ref, path) {
-  if (!ref) return null;
+  if (!ref || !existsSync(repo)) return null;
   try {
     const out = execFileSync("git", ["-C", repo, "ls-tree", "--name-only", ref, "--", path], {
       encoding: "utf8",
@@ -411,6 +420,7 @@ function geometryAgreement(artText, patText) {
 
 /** rc of a git command that is allowed to fail — the ancestor probe's answer IS its exit code. */
 function gitRc(cwd, args) {
+  if (!existsSync(cwd)) return null;
   try {
     execFileSync("git", ["-C", cwd, ...args], { stdio: "ignore" });
     return 0;
@@ -742,22 +752,138 @@ function build() {
   };
 }
 
-const args = new Set(process.argv.slice(2));
-const json = JSON.stringify(build(), null, 2) + "\n";
-if (args.has("--write")) {
-  writeFileSync(REGISTER, json);
-  process.stdout.write(`wrote ${REGISTER} (${Buffer.byteLength(json, "utf8")} B)\n`);
-} else if (args.has("--check")) {
-  const current = existsSync(REGISTER) ? readFileSync(REGISTER, "utf8") : null;
-  if (current === null) {
-    process.stdout.write(`MISSING ${REGISTER}\n`);
-    process.exitCode = 1;
-  } else if (current === json) {
-    process.stdout.write(`register is current: ${REGISTER}\n`);
-  } else {
+export { build };
+
+/**
+ * Grade only the art-measurable pins of a committed register against a fresh
+ * measurement when the mirror checkout is unavailable (honest degradation).
+ */
+export function gradeArtLegs(committed, fresh) {
+  const issues = [];
+  if (!committed || typeof committed !== "object") {
+    return ["committed register is not a JSON object"];
+  }
+  if (committed.schema !== fresh.schema) {
+    issues.push(`schema drifted (${committed.schema} vs ${fresh.schema})`);
+  }
+  if (committed.generated_by !== fresh.generated_by) {
+    issues.push(`generated_by drifted (${committed.generated_by} vs ${fresh.generated_by})`);
+  }
+
+  const committedPairs = new Map((committed.pairs ?? []).map((p) => [p.id, p]));
+  const freshPairs = new Map((fresh.pairs ?? []).map((p) => [p.id, p]));
+  if (committedPairs.size !== freshPairs.size) {
+    issues.push(`pair count drifted (${committedPairs.size} vs ${freshPairs.size})`);
+  }
+
+  for (const [id, freshPair] of freshPairs) {
+    const committedPair = committedPairs.get(id);
+    if (!committedPair) {
+      issues.push(`${id}: missing from committed register`);
+      continue;
+    }
+    if (committedPair.kind !== freshPair.kind) {
+      issues.push(`${id}: kind drifted (${committedPair.kind} vs ${freshPair.kind})`);
+    }
+    if (JSON.stringify(committedPair.art) !== JSON.stringify(freshPair.art)) {
+      issues.push(`${id}: art leg drifted from working tree`);
+    }
+    const artGuardsCommitted = (committedPair.guards ?? []).filter((g) => g.side === "art");
+    const artGuardsFresh = (freshPair.guards ?? []).filter((g) => g.side === "art");
+    if (JSON.stringify(artGuardsCommitted) !== JSON.stringify(artGuardsFresh)) {
+      issues.push(`${id}: art guard legs drifted from working tree`);
+    }
+    const recipe = freshPair.body_identity?.recipe;
+    if (recipe && committedPair.body_identity?.art) {
+      const artBodyStats = sliceStats(bodyOf(readText(join(ROOT, freshPair.art.path)), recipe));
+      if (JSON.stringify(committedPair.body_identity.art) !== JSON.stringify(artBodyStats)) {
+        issues.push(`${id}: art body stats under recipe ${recipe} drifted`);
+      }
+    }
+  }
+
+  const committedNotTwins = new Map((committed.not_twins ?? []).map((n) => [n.path, n]));
+  for (const freshNotTwin of fresh.not_twins ?? []) {
+    if (freshNotTwin.side !== "art-only") continue;
+    const committedNotTwin = committedNotTwins.get(freshNotTwin.path);
+    if (!committedNotTwin) {
+      issues.push(`not_twins ${freshNotTwin.path}: missing from committed register`);
+      continue;
+    }
+    if (JSON.stringify(committedNotTwin.pins) !== JSON.stringify(freshNotTwin.pins)) {
+      issues.push(`not_twins ${freshNotTwin.path}: art-only pins drifted`);
+    }
+  }
+  return issues;
+}
+
+export function runCli(argv = process.argv.slice(2)) {
+  const args = new Set(argv);
+  const built = build();
+  const mirrorAvailable = built.basis.patents_tip !== null;
+  const json = JSON.stringify(built, null, 2) + "\n";
+
+  if (args.has("--write")) {
+    if (!mirrorAvailable) {
+      process.stderr.write(
+        `REFUSED --write: no patents checkout / live tip at ${MIRROR_REPO} ` +
+          "(pass ART_TWIN_MIRROR_REPO=<patents repo> to regenerate without clobbering patents pins)\n",
+      );
+      process.exitCode = 1;
+      return 1;
+    }
+    writeFileSync(REGISTER, json);
+    process.stdout.write(`wrote ${REGISTER} (${Buffer.byteLength(json, "utf8")} B)\n`);
+    return 0;
+  }
+
+  if (args.has("--check")) {
+    const current = existsSync(REGISTER) ? readFileSync(REGISTER, "utf8") : null;
+    if (current === null) {
+      process.stdout.write(`MISSING ${REGISTER}\n`);
+      process.exitCode = 1;
+      return 1;
+    }
+    if (!mirrorAvailable) {
+      let committed;
+      try {
+        committed = JSON.parse(current);
+      } catch (err) {
+        process.stderr.write(`INVALID JSON in ${REGISTER}: ${err.message}\n`);
+        process.exitCode = 1;
+        return 1;
+      }
+      const issues = gradeArtLegs(committed, built);
+      if (issues.length > 0) {
+        process.stdout.write(
+          `register art legs are STALE (mirror legs UNMEASURED — no patents checkout at ${MIRROR_REPO}): ${REGISTER}\n`,
+        );
+        for (const issue of issues) process.stdout.write(`  - ${issue}\n`);
+        process.exitCode = 1;
+        return 1;
+      }
+      process.stdout.write(
+        `register art legs are current (mirror legs UNMEASURED — no patents checkout at ${MIRROR_REPO}): ${REGISTER}\n`,
+      );
+      return 0;
+    }
+    if (current === json) {
+      process.stdout.write(`register is current: ${REGISTER}\n`);
+      return 0;
+    }
     process.stdout.write(`register is STALE against these bytes: ${REGISTER}\n`);
     process.exitCode = 1;
+    return 1;
   }
-} else {
+
   process.stdout.write(json);
+  return 0;
+}
+
+const isInvokedDirectly =
+  typeof process.argv[1] === "string" &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href;
+
+if (isInvokedDirectly) {
+  runCli();
 }

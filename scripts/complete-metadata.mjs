@@ -241,13 +241,29 @@ export function sitemapPages(pages, readSource, fileSet) {
   return { entries: [...seen].map(([url, file]) => ({ url, file })), skipped };
 }
 
+function stripHtmlComments(source) {
+  return source.replace(/<!--[\s\S]*?-->/g, "");
+}
+
+function escapeRegExp(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function metaTags(source) {
-  return [...source.matchAll(/<meta\b[\s\S]*?(?:\/>|>)/gi)].map((match) => match[0]);
+  return [...stripHtmlComments(source).matchAll(/<meta\b[\s\S]*?(?:\/>|>)/gi)].map((match) => match[0]);
 }
 
 function attributeOf(tag, name) {
-  const match = tag.match(new RegExp(`\\b${name}=["']([\\s\\S]*?)["']`, "i"));
-  return match ? match[1] : null;
+  const match = tag.match(
+    new RegExp(`(?:^|\\s)${escapeRegExp(name)}\\s*=\\s*(["'])([\\s\\S]*?)\\1`, "i"),
+  );
+  return match ? match[2] : null;
+}
+
+function hasCanonicalLink(source) {
+  return [...stripHtmlComments(source).matchAll(/<link\b[\s\S]*?(?:\/>|>)/gi)].some(
+    (match) => attributeOf(match[0], "rel")?.toLowerCase() === "canonical",
+  );
 }
 
 /** Raw attribute text of a <meta> tag matched by `predicate(name, content)`. */
@@ -405,7 +421,7 @@ export function missingTags({ file, source, fileSet }) {
   if (shell) {
     // A meta-refresh shell gets one thing only: a canonical that collapses it
     // onto its target. No og block, because the shell is not the document.
-    if (canonical && /<link\b[^>]*rel=["']canonical["']/i.test(source)) {
+    if (canonical && hasCanonicalLink(source)) {
       return { lines: [], added: [], image: null, descriptionSource: "redirect-shell" };
     }
     const lines = canonical ? [`<link rel="canonical" href="${canonical}">`] : [];
@@ -421,7 +437,11 @@ export function missingTags({ file, source, fileSet }) {
   const title = pageTitle(source);
   const declaredDescription = pageDescription(source);
   const heading = declaredDescription ? null : pageHeading(source);
-  const description = declaredDescription ?? (heading ? truncate(escapeAttribute(heading)) : null);
+  const description = declaredDescription
+    ? escapeAttribute(declaredDescription)
+    : heading
+      ? truncate(escapeAttribute(heading))
+      : null;
 
   const lines = [];
   const added = [];
@@ -454,10 +474,10 @@ export function missingTags({ file, source, fileSet }) {
     added.push(image.dangling ? "og:image(repair-dangling)" : "og:image(normalise-absolute)");
   }
   if (!canonical) {
-    if (isNoIndex(source) && /<link\b[^>]*rel=["']canonical["']/i.test(source)) {
+    if (isNoIndex(source) && hasCanonicalLink(source)) {
       added.push("canonical(REMOVE:page-is-noindex)");
     }
-  } else if (!/<link\b[^>]*rel=["']canonical["']/i.test(source)) {
+  } else if (!hasCanonicalLink(source)) {
     lines.push(`<link rel="canonical" href="${canonical}">`);
     added.push("canonical");
   }
