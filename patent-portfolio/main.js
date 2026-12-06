@@ -329,7 +329,9 @@ class PatentMuseum {
         console.log('Reducing quality for memory pressure...');
         
         if (this.performanceManager) {
-            this.performanceManager.setPreset('low');
+            // applyPreset() is the PerformanceManager API (ART-H16: the
+            // old setPreset() call threw TypeError — no such method).
+            this.performanceManager.applyPreset('low');
         }
         
         // Disable expensive effects
@@ -1265,7 +1267,10 @@ class PatentMuseum {
         document.addEventListener('debug-quality-change', (e) => {
             const preset = e.detail?.preset;
             if (preset && this.performanceManager) {
-                this.performanceManager.setQuality(preset);
+                // applyPreset() validates against QUALITY_PRESETS and
+                // warns-and-returns on unknown names (ART-H16: the old
+                // setQuality() call threw TypeError — no such method).
+                this.performanceManager.applyPreset(preset);
                 console.log(`Quality preset changed to: ${preset}`);
             }
         });
