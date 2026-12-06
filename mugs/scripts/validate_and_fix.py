@@ -9,9 +9,7 @@ import json
 import os
 import re
 import tempfile
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
 from urllib.parse import urlparse
 import httpx
 
@@ -214,7 +212,7 @@ async def validate_products():
             if result["url_works"]:
                 print(f"   ✅ URL works: {result['working_url']}")
             else:
-                print(f"   ❌ No working URL found")
+                print("   ❌ No working URL found")
 
             results.append(result)
             await asyncio.sleep(1)  # Rate limit

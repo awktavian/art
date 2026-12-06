@@ -351,9 +351,9 @@ async def fix_images(dry_run: bool = False) -> None:
             )
             
             if result and result[1] and result[1].is_verified:
-                print(f"   ✅ Found and verified image")
+                print("   ✅ Found and verified image")
             else:
-                print(f"   ⚠️  Could not verify image")
+                print("   ⚠️  Could not verify image")
                 
         except Exception as e:
             print(f"   ❌ Error: {str(e)[:50]}")

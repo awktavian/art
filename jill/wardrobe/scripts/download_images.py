@@ -229,7 +229,7 @@ async def main():
         print("✗ gallery.json 'products' must be a list")
         return
     print(f"\n{'='*60}")
-    print(f"IMAGE DOWNLOADER — Jill's Curated Wardrobe")
+    print("IMAGE DOWNLOADER — Jill's Curated Wardrobe")
     print(f"{'='*60}\n")
     print(f"Found {len(products)} products to process\n")
     

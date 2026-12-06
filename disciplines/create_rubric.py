@@ -276,10 +276,7 @@ def create_rubric(output_path: str | Path = DEFAULT_OUTPUT):
     header_fill = PatternFill(start_color='2F5496', end_color='2F5496', fill_type='solid')
     
     subheader_font = Font(name='Calibri', size=11, bold=True)
-    subheader_fill = PatternFill(start_color='D6DCE4', end_color='D6DCE4', fill_type='solid')
-    
-    data_font = Font(name='Calibri', size=10)
-    
+
     green_fill = PatternFill(start_color='C6EFCE', end_color='C6EFCE', fill_type='solid')
     yellow_fill = PatternFill(start_color='FFEB9C', end_color='FFEB9C', fill_type='solid')
     red_fill = PatternFill(start_color='FFC7CE', end_color='FFC7CE', fill_type='solid')
