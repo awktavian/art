@@ -1085,7 +1085,25 @@ brew install --cask claude-code</code><button class="copy-btn" onclick="copyCode
     if (checklist) {
         const items = checklist.querySelectorAll('li');
         const key = 'claude-setup-checklist';
-        const saved = JSON.parse(localStorage.getItem(key) || '[]');
+        // === STORAGE HELPERS (ART-H7) START ===
+        // The persisted row is adopted only through this helper: a polluted
+        // localStorage row must not crash checklist init. Only in-range
+        // integer item indices survive (first-seen order).
+        function readStoredChecklist(storeKey, itemCount) {
+            let parsed;
+            try { parsed = JSON.parse(localStorage.getItem(storeKey)); } catch { return []; }
+            if (!Array.isArray(parsed)) return [];
+            const seen = new Set();
+            const clean = [];
+            for (const entry of parsed) {
+                if (!Number.isInteger(entry) || entry < 0 || entry >= itemCount || seen.has(entry)) continue;
+                seen.add(entry);
+                clean.push(entry);
+            }
+            return clean;
+        }
+        // === STORAGE HELPERS END ===
+        const saved = readStoredChecklist(key, items.length);
 
         function updateChecklist() {
             const checked = [];
