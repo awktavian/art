@@ -13,6 +13,82 @@ const MAX_PATH_LENGTH = 100;
 // Colony order for consistency
 const COLONY_ORDER = ['spark', 'forge', 'flow', 'nexus', 'beacon', 'grove', 'crystal'];
 
+function isPlainObject(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function finiteNumber(value, fallback) {
+    return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+function stringArray(value, fallback = []) {
+    if (!Array.isArray(value)) return [...fallback];
+    return value.filter((entry) => typeof entry === 'string');
+}
+
+function boolMap(value, defaults) {
+    const out = { ...defaults };
+    if (!isPlainObject(value)) return out;
+    for (const key of Object.keys(defaults)) {
+        if (Object.prototype.hasOwnProperty.call(value, key) && typeof value[key] === 'boolean') {
+            out[key] = value[key];
+        }
+    }
+    return out;
+}
+
+function numberMap(value, defaults) {
+    const out = { ...defaults };
+    if (!isPlainObject(value)) return out;
+    for (const key of Object.keys(defaults)) {
+        out[key] = finiteNumber(value[key], defaults[key]);
+    }
+    return out;
+}
+
+// Per-field sanitisation of a persisted row: a corrupt field falls back to
+// its default instead of crashing the render loop (`viewedPatents.filter`,
+// `Object.entries(wingTime)`, `sessions.push`, …) or adopting a prototype
+// key. Unknown top-level keys are dropped, never spread.
+function sanitizeState(parsed, defaults) {
+    if (!isPlainObject(parsed)) return null;
+    const position = isPlainObject(parsed.currentPosition) ? parsed.currentPosition : {};
+    const rotation = isPlainObject(parsed.cameraRotation) ? parsed.cameraRotation : {};
+    const interactionStyles = new Set(['explorer', 'reader', 'interactor']);
+    const paces = new Set(['slow', 'medium', 'fast']);
+    return {
+        ...defaults,
+        version: finiteNumber(parsed.version, defaults.version),
+        firstVisit: finiteNumber(parsed.firstVisit, defaults.firstVisit),
+        totalVisits: finiteNumber(parsed.totalVisits, defaults.totalVisits),
+        totalTimeSeconds: finiteNumber(parsed.totalTimeSeconds, defaults.totalTimeSeconds),
+        currentPosition: {
+            x: finiteNumber(position.x, defaults.currentPosition.x),
+            y: finiteNumber(position.y, defaults.currentPosition.y),
+            z: finiteNumber(position.z, defaults.currentPosition.z),
+        },
+        cameraRotation: {
+            x: finiteNumber(rotation.x, defaults.cameraRotation.x),
+            y: finiteNumber(rotation.y, defaults.cameraRotation.y),
+        },
+        visitedWings: boolMap(parsed.visitedWings, defaults.visitedWings),
+        viewedPatents: stringArray(parsed.viewedPatents, defaults.viewedPatents),
+        discoveredSecrets: stringArray(parsed.discoveredSecrets, defaults.discoveredSecrets),
+        interactions: numberMap(parsed.interactions, defaults.interactions),
+        wingTime: numberMap(parsed.wingTime, defaults.wingTime),
+        favoriteWing: typeof parsed.favoriteWing === 'string' ? parsed.favoriteWing : defaults.favoriteWing,
+        interactionStyle: interactionStyles.has(parsed.interactionStyle)
+            ? parsed.interactionStyle
+            : defaults.interactionStyle,
+        preferredPace: paces.has(parsed.preferredPace)
+            ? parsed.preferredPace
+            : defaults.preferredPace,
+        sessions: Array.isArray(parsed.sessions)
+            ? parsed.sessions.filter((s) => isPlainObject(s))
+            : [...defaults.sessions],
+    };
+}
+
 /**
  * Default journey state for new visitors
  */
@@ -105,14 +181,18 @@ export class JourneyTracker {
             const stored = localStorage.getItem(STORAGE_KEY);
             if (stored) {
                 const parsed = JSON.parse(stored);
-                // Merge with defaults to handle new fields
+                const defaults = getDefaultState();
+                const sanitised = sanitizeState(parsed, defaults);
+                if (!sanitised) throw new Error('persisted journey state is not an object');
+                // Always start a new session
+                const zone = isPlainObject(parsed) && typeof parsed.currentZone === 'string'
+                    ? parsed.currentZone
+                    : 'rotunda';
                 this.state = {
-                    ...getDefaultState(),
-                    ...parsed,
-                    // Always start a new session
+                    ...sanitised,
                     currentSession: {
                         start: Date.now(),
-                        path: [parsed.currentZone || 'rotunda'],
+                        path: [zone],
                         patentsViewed: 0,
                         secretsFound: 0
                     }
