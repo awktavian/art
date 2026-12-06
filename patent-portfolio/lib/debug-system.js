@@ -886,12 +886,11 @@ export class DebugManager {
             this.hud.show();
         }
         
-        // Handle teleport param
+        // Handle teleport param — coordinates are validated centrally in
+        // teleport(); non-finite / out-of-range values are refused there.
         if (this.params.teleport) {
             const [x, y, z] = this.params.teleport.split(',').map(parseFloat);
-            if (!isNaN(x) && !isNaN(z)) {
-                setTimeout(() => this.teleport(x, y || 1.7, z), 1000);
-            }
+            setTimeout(() => this.teleport(x, y || 1.7, z), 1000);
         }
     }
     
@@ -1136,9 +1135,26 @@ export class DebugManager {
     }
     
     teleport(x, y, z) {
-        if (this.camera && !isNaN(x) && !isNaN(y) && !isNaN(z)) {
-            this.camera.position.set(x, y, z);
-            this.console?.log(`Teleported to ${x}, ${y}, ${z}`, 'info');
+        // Defensive hardening (ART-H16): coordinates arrive from the URL
+        // query string (?teleport=x,y,z) or the debug console, so an
+        // isNaN check alone let Infinity (parseFloat('Infinity')) and
+        // absurd finite magnitudes (1e9, 1e308) through to
+        // camera.position.set() — permanently breaking the frame and the
+        // navigation state until reload. Refuse anything non-finite or
+        // outside a generous envelope (museum extent is +-65m, ceiling
+        // 28m; 200/100 is ~3x both) and leave the camera untouched.
+        const [nx, ny, nz] = [x, y, z].map(Number);
+        if (![nx, ny, nz].every(Number.isFinite)) {
+            console.warn(`Refusing teleport with non-finite coordinate: ${x}, ${y}, ${z}`);
+            return;
+        }
+        if (Math.abs(nx) > 200 || Math.abs(nz) > 200 || ny < 0 || ny > 100) {
+            console.warn(`Refusing teleport outside museum bounds: ${nx}, ${ny}, ${nz}`);
+            return;
+        }
+        if (this.camera) {
+            this.camera.position.set(nx, ny, nz);
+            this.console?.log(`Teleported to ${nx}, ${ny}, ${nz}`, 'info');
         }
     }
     
