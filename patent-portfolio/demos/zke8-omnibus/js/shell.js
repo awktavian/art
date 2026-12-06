@@ -55,6 +55,19 @@ const fmt = (x) => (typeof x === 'number' && Number.isFinite(x) ? x.toExponentia
 // URL <-> state
 // ---------------------------------------------------------------------------
 
+// Render-state envelope. The URL is the reproduction recipe, so a hostile
+// hash must not render a garbage picture: amplitude is clamped to the UI
+// control's own range (the number input's min, plus a ceiling — the carrier
+// is a triangle wave in [-1, 1], so amplitude 10 already saturates the
+// lattice and anything above it is noise), frame is capped (t*omega loses
+// float precision far beyond ~1e6, and ~4.6 h of 60 fps animation is the
+// sane lifetime of a reproduction URL), and the seed is budgeted (the
+// default is 15 chars; 128 keeps hash cost and URL bloat bounded).
+export const AMPLITUDE_MIN = 0.25;
+export const AMPLITUDE_MAX = 10;
+export const FRAME_MAX = 1_000_000;
+export const SEED_MAX_LENGTH = 128;
+
 /** Parse the hash into the render state. Unknown keys are kept but ignored, and
  *  a malformed number is reported rather than silently defaulted — a typo in a
  *  reproduction URL must not become a different picture with the same URL text. */
@@ -73,7 +86,16 @@ export function parseHash(hash) {
   for (const key of Object.keys(defaults)) {
     const raw = params.get(key);
     if (raw === null) { out.values[key] = defaults[key]; continue; }
-    if (key === 'seed') { out.values.seed = raw; continue; }
+    if (key === 'seed') {
+      // A truncated seed names a different picture than the URL spells, so —
+      // unlike the numeric clamps below — the cut is REPORTED, not silent.
+      if (raw.length > SEED_MAX_LENGTH) {
+        out.notes.push(`seed is ${raw.length} chars, over the ${SEED_MAX_LENGTH}-char budget; using the first ${SEED_MAX_LENGTH}`);
+        out.values.seed = raw.slice(0, SEED_MAX_LENGTH);
+        continue;
+      }
+      out.values.seed = raw; continue;
+    }
     if (key === 'law') {
       // A closed enum, graded the same way a malformed number is: reported, then
       // defaulted. `#law=omnibus` must not silently render the house picture and
@@ -92,9 +114,10 @@ export function parseHash(hash) {
     out.values[key] = num;
   }
   out.values.levels = Math.max(LADDER_MIN_LEVELS, Math.min(LADDER_MAX_LEVELS, Math.round(out.values.levels)));
-  out.values.frame = Math.max(0, Math.round(out.values.frame));
+  out.values.frame = Math.min(FRAME_MAX, Math.max(0, Math.round(out.values.frame)));
   out.values.threshold = Math.max(0, out.values.threshold);
   out.values.epsDraw = Math.max(1e-6, out.values.epsDraw);
+  out.values.amplitude = Math.min(AMPLITUDE_MAX, Math.max(AMPLITUDE_MIN, out.values.amplitude));
   return out;
 }
 
@@ -559,7 +582,7 @@ export async function start(config) {
   const seedEl = $('seed');
   if (seedEl) { seedEl.value = state.seed; seedEl.addEventListener('change', () => { state.seed = seedEl.value || 'e8-omnibus-1102'; history.replaceState(null, '', hashFor(state)); schedule(); }); }
   const frameEl = $('frame');
-  if (frameEl) { frameEl.value = state.frame; frameEl.addEventListener('change', () => { state.frame = Math.max(0, Math.round(Number(frameEl.value) || 0)); frameEl.value = state.frame; tick = state.frame; history.replaceState(null, '', hashFor(state)); schedule(); }); }
+  if (frameEl) { frameEl.value = state.frame; frameEl.addEventListener('change', () => { state.frame = Math.min(FRAME_MAX, Math.max(0, Math.round(Number(frameEl.value) || 0))); frameEl.value = state.frame; tick = state.frame; history.replaceState(null, '', hashFor(state)); schedule(); }); }
   const levelsEl = $('levels');
   if (levelsEl) { levelsEl.value = state.levels; levelsEl.addEventListener('input', () => { state.levels = Number(levelsEl.value); const o = $('levels-out'); if (o) o.textContent = String(state.levels); schedule(); }); levelsEl.addEventListener('change', () => history.replaceState(null, '', hashFor(state))); }
   const thrEl = $('threshold');
