@@ -626,11 +626,30 @@
         }
     }
     
+    // === STORAGE HELPERS (ART-H12) START ===
+    // Clean view of the easter-eggs row: only the eggs this page can mint
+    // survive. The old load built the Set straight from JSON.parse(saved):
+    // a string row spread into a Set of characters, and junk ids entered
+    // the hunt and were re-saved.
+    function cleanEasterEggs(raw) {
+        const KNOWN_EGGS = ['konami', 'nightMode', 'figmaType', 'hiddenMessage', 'grain'];
+        if (!Array.isArray(raw)) return [];
+        const seen = new Set();
+        const out = [];
+        for (const egg of raw) {
+            if (typeof egg !== 'string' || !KNOWN_EGGS.includes(egg) || seen.has(egg)) continue;
+            seen.add(egg);
+            out.push(egg);
+        }
+        return out;
+    }
+    // === STORAGE HELPERS END ===
+
     function loadEasterEggs() {
         try {
             const saved = localStorage.getItem('figma-easter-eggs');
             if (saved) {
-                state.easterEggsFound = new Set(JSON.parse(saved));
+                state.easterEggsFound = new Set(cleanEasterEggs(JSON.parse(saved)));
             }
         } catch (e) {
             // Ignore localStorage errors

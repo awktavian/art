@@ -62,9 +62,105 @@
     const ORDER_STATE_KEY = 'jill_order_state_v1';
     // Values: 'wishlisted' | 'considering' | 'ordered' | 'purchased' | 'owned' | 'returned'
 
+    // === STORAGE HELPERS (ART-H12) START ===
+    // localStorage is the store of record, so its rows are untrusted input:
+    // every read/write path rebuilds a clean view through these helpers and
+    // persists only that view. Well-formed rows round-trip unchanged.
+
+    function cleanHeartIds(raw) {
+        if (!Array.isArray(raw)) return [];
+        const seen = new Set();
+        const out = [];
+        for (const id of raw) {
+            if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue;
+            seen.add(id);
+            out.push(id);
+        }
+        return out;
+    }
+
+    function cleanOrderState(raw) {
+        const KNOWN_ORDER_STATUSES = ['wishlisted', 'considering', 'ordered', 'purchased', 'owned', 'returned'];
+        const out = {};
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+        for (const productId of Object.keys(raw)) {
+            if (typeof productId !== 'string' || productId.length === 0 || productId === '__proto__') continue;
+            const entry = raw[productId];
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+            if (!KNOWN_ORDER_STATUSES.includes(entry.status)) continue;
+            const at = entry.updated_at;
+            out[productId] = {
+                status: entry.status,
+                updated_at: (typeof at === 'number' && Number.isFinite(at) && at >= 0) ? at : 0,
+            };
+        }
+        return out;
+    }
+
+    function cleanBadges(raw) {
+        const num = (v) => (typeof v === 'number' && Number.isFinite(v) && v >= 0) ? v : 0;
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { favorites: 0, orders: 0 };
+        return { favorites: num(raw.favorites), orders: num(raw.orders) };
+    }
+
+    function cleanHeartsHistory(raw) {
+        if (!Array.isArray(raw)) return [];
+        const out = [];
+        for (const entry of raw) {
+            if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+            const ts = entry.timestamp;
+            const cleanEntry = {
+                items: cleanHeartIds(entry.items),
+                timestamp: (typeof ts === 'number' && Number.isFinite(ts) && ts >= 0) ? ts : 0,
+            };
+            if (typeof entry.gallery === 'string' && entry.gallery.length > 0) {
+                cleanEntry.gallery = entry.gallery;
+            }
+            out.push(cleanEntry);
+        }
+        return out;
+    }
+
+    function cleanOrderDetails(raw) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+        const out = {};
+        for (const key of Object.keys(raw)) {
+            if (key === '__proto__') continue;
+            if (typeof raw[key] === 'string') out[key] = raw[key];
+        }
+        return out;
+    }
+
+    function cleanOrdersList(raw) {
+        if (!Array.isArray(raw)) return [];
+        const out = [];
+        for (const order of raw) {
+            if (!order || typeof order !== 'object' || Array.isArray(order)) continue;
+            if (typeof order.id !== 'string' || order.id.length === 0) continue;
+            const str = (v) => (typeof v === 'string' ? v : '');
+            const at = order.updated_at;
+            out.push({
+                id: order.id,
+                kind: str(order.kind),
+                active: order.active === true,
+                brand: str(order.brand),
+                item: str(order.item),
+                size: str(order.size),
+                total: str(order.total),
+                status: str(order.status),
+                product_ids: cleanHeartIds(order.product_ids),
+                local_images: cleanHeartIds(order.local_images),
+                details: cleanOrderDetails(order.details),
+                updated_at: (typeof at === 'number' && Number.isFinite(at) && at >= 0) ? at : 0,
+            });
+        }
+        return out;
+    }
+    // === STORAGE HELPERS END ===
+
     function loadOrderState() {
         try {
-            return JSON.parse(localStorage.getItem(ORDER_STATE_KEY) || '{}');
+            return cleanOrderState(JSON.parse(localStorage.getItem(ORDER_STATE_KEY) || '{}'));
         } catch {
             return {};
         }
@@ -72,7 +168,7 @@
 
     function saveOrderState(state) {
         try {
-            localStorage.setItem(ORDER_STATE_KEY, JSON.stringify(state));
+            localStorage.setItem(ORDER_STATE_KEY, JSON.stringify(cleanOrderState(state)));
         } catch (e) {
             console.warn('Could not save order state:', e);
         }
@@ -167,12 +263,12 @@
     const ORDERS_LIST_KEY = 'jill_orders_v2';
 
     function loadOrdersList() {
-        try { return JSON.parse(localStorage.getItem(ORDERS_LIST_KEY) || '[]'); }
+        try { return cleanOrdersList(JSON.parse(localStorage.getItem(ORDERS_LIST_KEY) || '[]')); }
         catch { return []; }
     }
 
     function saveOrdersList(list) {
-        try { localStorage.setItem(ORDERS_LIST_KEY, JSON.stringify(list)); }
+        try { localStorage.setItem(ORDERS_LIST_KEY, JSON.stringify(cleanOrdersList(list))); }
         catch (e) { console.warn('Could not save orders list', e); }
     }
 
@@ -313,12 +409,12 @@
     const BADGE_KEY = 'jill_badges_v2';
 
     function loadBadges() {
-        try { return JSON.parse(localStorage.getItem(BADGE_KEY) || '{"favorites":0,"orders":0}'); }
+        try { return cleanBadges(JSON.parse(localStorage.getItem(BADGE_KEY) || '{"favorites":0,"orders":0}')); }
         catch { return { favorites: 0, orders: 0 }; }
     }
 
     function saveBadges(b) {
-        try { localStorage.setItem(BADGE_KEY, JSON.stringify(b)); } catch {}
+        try { localStorage.setItem(BADGE_KEY, JSON.stringify(cleanBadges(b))); } catch {}
     }
 
     function bumpBadge(kind, by = 1) {
@@ -394,8 +490,8 @@
             await CommerceClient.initialize();
             
             // Migrate old hearts to commerce client
-            const oldEvening = JSON.parse(localStorage.getItem(HEARTS_KEYS.evening) || '[]');
-            const oldWardrobe = JSON.parse(localStorage.getItem(HEARTS_KEYS.wardrobe) || '[]');
+            const oldEvening = cleanHeartIds(JSON.parse(localStorage.getItem(HEARTS_KEYS.evening) || '[]'));
+            const oldWardrobe = cleanHeartIds(JSON.parse(localStorage.getItem(HEARTS_KEYS.wardrobe) || '[]'));
             const allOld = [...new Set([...oldEvening, ...oldWardrobe])];
             
             for (const productId of allOld) {
@@ -434,8 +530,8 @@
         }
         
         try {
-            const evening = JSON.parse(localStorage.getItem(HEARTS_KEYS.evening) || '[]');
-            const wardrobe = JSON.parse(localStorage.getItem(HEARTS_KEYS.wardrobe) || '[]');
+            const evening = cleanHeartIds(JSON.parse(localStorage.getItem(HEARTS_KEYS.evening) || '[]'));
+            const wardrobe = cleanHeartIds(JSON.parse(localStorage.getItem(HEARTS_KEYS.wardrobe) || '[]'));
             
             // Merge both sets
             const allHearts = new Set([...evening]);
@@ -462,11 +558,11 @@
         if (useCommerceClient) return;
         
         try {
-            const hearts = Array.from(heartedSet);
+            const hearts = cleanHeartIds(Array.from(heartedSet));
             localStorage.setItem(HEARTS_KEYS.evening, JSON.stringify(hearts));
-            
+
             // Also save to history with timestamp
-            const history = JSON.parse(localStorage.getItem(HEARTS_KEYS.history) || '[]');
+            const history = cleanHeartsHistory(JSON.parse(localStorage.getItem(HEARTS_KEYS.history) || '[]'));
             history.push({
                 gallery: 'evening',
                 items: hearts,

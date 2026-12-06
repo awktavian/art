@@ -153,6 +153,42 @@ const outfits = {
 const HEARTS_KEY = 'jill_wardrobe_hearts';
 const HEARTS_HISTORY_KEY = 'jill_wardrobe_hearts_history';
 
+// === STORAGE HELPERS (ART-H12) START ===
+// localStorage is the store of record, so its rows are untrusted input:
+// every read/write path rebuilds a clean view through these helpers and
+// persists only that view. Well-formed rows round-trip unchanged.
+
+function cleanHeartIds(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const id of raw) {
+        if (typeof id !== 'string' || id.length === 0 || seen.has(id)) continue;
+        seen.add(id);
+        out.push(id);
+    }
+    return out;
+}
+
+function cleanHeartsHistory(raw) {
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const entry of raw) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const ts = entry.timestamp;
+        const cleanEntry = {
+            items: cleanHeartIds(entry.items),
+            timestamp: (typeof ts === 'number' && Number.isFinite(ts) && ts >= 0) ? ts : 0,
+        };
+        if (typeof entry.gallery === 'string' && entry.gallery.length > 0) {
+            cleanEntry.gallery = entry.gallery;
+        }
+        out.push(cleanEntry);
+    }
+    return out;
+}
+// === STORAGE HELPERS END ===
+
 // Use CommerceClient if available (loaded from shared/commerce-client.js)
 const useCommerceClient = typeof CommerceClient !== 'undefined';
 
@@ -176,7 +212,7 @@ function _migrateOldHearts() {
     try {
         const oldHearts = localStorage.getItem(HEARTS_KEY);
         if (oldHearts) {
-            const hearts = JSON.parse(oldHearts);
+            const hearts = cleanHeartIds(JSON.parse(oldHearts));
             hearts.forEach(productId => {
                 const product = products[productId];
                 if (product && !CommerceClient.isWishlisted(productId)) {
@@ -208,7 +244,7 @@ function getHeartedItems() {
     }
     try {
         const stored = localStorage.getItem(HEARTS_KEY);
-        return stored ? JSON.parse(stored) : [];
+        return stored ? cleanHeartIds(JSON.parse(stored)) : [];
     } catch (e) {
         return [];
     }
@@ -219,11 +255,12 @@ function getHeartedItems() {
  */
 function saveHeartedItems(items) {
     try {
-        localStorage.setItem(HEARTS_KEY, JSON.stringify(items));
+        const cleanItems = cleanHeartIds(items);
+        localStorage.setItem(HEARTS_KEY, JSON.stringify(cleanItems));
         // Also save to history with timestamp for future recommendations
         const history = getHeartsHistory();
         history.push({
-            items: [...items],
+            items: cleanItems,
             timestamp: Date.now()
         });
         // Keep last 50 snapshots
@@ -240,7 +277,7 @@ function saveHeartedItems(items) {
 function getHeartsHistory() {
     try {
         const stored = localStorage.getItem(HEARTS_HISTORY_KEY);
-        return stored ? JSON.parse(stored) : [];
+        return stored ? cleanHeartsHistory(JSON.parse(stored)) : [];
     } catch (e) {
         return [];
     }
