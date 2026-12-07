@@ -40,7 +40,19 @@
  * 95214982 (the ART-H22 head) before the doors existed; pins are the pre-
  * existing real-traffic behavior the cure must not break.
  *
- * Filed by lane OMNIRATCHET-ART-H23, 2026-12-06, campaign OMNIRATCHET-1205.
+ * ART-H24 extended the census to what the frame door cannot see in
+ * claude-proxy.js: admission. server.js carries the trio between a client and
+ * its paid sink — an origin check (close 4003), a session capacity
+ * (MAX_SESSIONS, close 4029) and a per-session token bucket; claude-proxy
+ * carried none of the three, so a single session could fan out scene_ticks
+ * without bound into api.anthropic.com on the operator's key, from any origin,
+ * with any number of concurrent director sessions admitted. The trio legs
+ * below were RED against 1ca3610 (the ART-H23 head). The frame-door legs above
+ * are pins the trio must not disturb, and MAX_FRAME_BYTES stays pinned to
+ * AUDIO_DELTA_MAX = 262144 (H23 rec 2 — the door does not widen here).
+ *
+ * Filed by lane OMNIRATCHET-ART-H23 (frame doors) and extended by lane
+ * OMNIRATCHET-ART-H24 (admission trio), 2026-12-06, campaign OMNIRATCHET-1205.
  */
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync } from "node:fs";
@@ -480,4 +492,108 @@ test("claude-proxy: a well-formed scene_tick still drives the director (pin)", a
   await flush();
   assert.equal(h.anthropic.turns.length, 1, "scene direction must survive the door");
   assert.equal(client.closed, null);
+});
+
+// ------------------------------------------------- claude-proxy admission trio (ART-H24)
+
+const SCENE_TICK = (n) => JSON.stringify({
+  type: "scene_tick",
+  tick_number: n,
+  elapsed_ms: n * 100,
+  scene_state: { characters: {}, world: null },
+  events: [{ name: "whistle" }],
+});
+
+test("claude-proxy: parseClaudeProxyConfig mints the admission trio from the server.js env budget, rejects junk bounds, and keeps the H23 frame door (red before the trio)", () => {
+  const good = Guards.parseClaudeProxyConfig(CLAUDE_ENV);
+  assert.equal(good.ok, true);
+  assert.equal(good.config.maxSessions, 5, "director sessions must default to the server.js MAX_SESSIONS budget");
+  assert.equal(good.config.rateTokensPerSec, 10);
+  assert.equal(good.config.rateBucketMax, 30);
+  assert.equal(good.config.allowedOrigins, null, "unset ALLOWED_ORIGINS must mean 'all', like server.js");
+  // H23 rec 2: the frame door stays pinned to AUDIO_DELTA_MAX — this lane must not widen it.
+  assert.equal(good.config.maxFrameBytes, 262144);
+
+  const tuned = Guards.parseClaudeProxyConfig({
+    ...CLAUDE_ENV,
+    ALLOWED_ORIGINS: "https://a.test, https://b.test",
+    MAX_SESSIONS: "1",
+    RATE_BUCKET_MAX: "2",
+  });
+  assert.equal(tuned.ok, true);
+  assert.deepEqual(tuned.config.allowedOrigins, ["https://a.test", "https://b.test"]);
+  assert.equal(tuned.config.maxSessions, 1);
+  assert.equal(tuned.config.rateBucketMax, 2);
+
+  for (const [key, bad] of [["MAX_SESSIONS", "0"], ["RATE_TOKENS_PER_SEC", "-3"], ["RATE_BUCKET_MAX", "nope"]]) {
+    const res = Guards.parseClaudeProxyConfig({ ...CLAUDE_ENV, [key]: bad });
+    assert.equal(res.ok, false, `${key}=${bad} must fail validation`);
+    assert.ok(res.missing.some((e) => e.startsWith(key)), `${key}=${bad} not named in missing list`);
+  }
+});
+
+test("claude-proxy: a scene_tick from a disallowed Origin never reaches the paid sink — close 4003 at admission (red before the trio)", async () => {
+  const h = loadProxy("realtime-proxy/claude-proxy.js", {
+    env: { ...CLAUDE_ENV, ALLOWED_ORIGINS: "https://awktavian.github.io" },
+  });
+  const { client } = h.connect({ headers: { origin: "https://evil.example" } });
+  client.fire("message", Buffer.from(SCENE_TICK(1)), false);
+  await flush();
+  assert.equal(client.closed?.code, 4003, "an Origin outside ALLOWED_ORIGINS was admitted to the director");
+  assert.equal(h.anthropic.turns.length, 0, "a tick from a disallowed origin drove a paid Anthropic call");
+});
+
+test("claude-proxy: connections beyond MAX_SESSIONS are refused 4029 and their ticks never fan out (red before the trio)", async () => {
+  const h = loadProxy("realtime-proxy/claude-proxy.js", { env: { ...CLAUDE_ENV, MAX_SESSIONS: "2" } });
+  const a = h.connect();
+  const b = h.connect();
+  const c = h.connect();
+  assert.equal(a.client.closed, null, "sessions inside capacity must be admitted");
+  assert.equal(b.client.closed, null);
+  assert.equal(c.client.closed?.code, 4029, "a third director session was admitted on MAX_SESSIONS=2");
+  c.client.fire("message", Buffer.from(SCENE_TICK(1)), false);
+  await flush();
+  assert.equal(h.anthropic.turns.length, 0, "the over-capacity session fanned out to the paid sink anyway");
+});
+
+test("claude-proxy: a single session cannot fan out unbounded ticks into the paid sink — the bucket answers, not silence (red before the trio)", async () => {
+  const h = loadProxy("realtime-proxy/claude-proxy.js", {
+    env: { ...CLAUDE_ENV, RATE_BUCKET_MAX: "2", RATE_TOKENS_PER_SEC: "1" },
+  });
+  const { client } = h.connect();
+  for (let n = 1; n <= 3; n += 1) client.fire("message", Buffer.from(SCENE_TICK(n)), false);
+  await flush();
+  assert.equal(h.anthropic.turns.length, 2, "the 3rd tick passed an absent rate check into the Anthropic request builder");
+  assert.ok(
+    client.sent.some((s) => s.includes("rate limited")),
+    "a bucket-refused frame must answer the client (scene-director.js reschedules its loop on the error channel, never on silence)",
+  );
+  assert.equal(client.closed, null, "rate limiting answers, it does not evict — same policy as server.js");
+});
+
+test("claude-proxy: legit traffic still drives the director with the trio wired (pin)", async () => {
+  const h = loadProxy("realtime-proxy/claude-proxy.js", {
+    env: { ...CLAUDE_ENV, ALLOWED_ORIGINS: "https://awktavian.github.io", MAX_SESSIONS: "3" },
+  });
+  const first = h.connect();
+  const second = h.connect();
+  first.client.fire("message", Buffer.from(SCENE_TICK(1)), false);
+  second.client.fire("message", Buffer.from(SCENE_TICK(1)), false);
+  await flush();
+  assert.equal(h.anthropic.turns.length, 2, "two allowed sessions within capacity must both direct");
+  assert.equal(first.client.closed, null);
+  assert.equal(second.client.closed, null);
+});
+
+test("claude-proxy.js carries all three admission doors between the frame door and the paid sink (standing fence, ART-H24)", () => {
+  const src = readFileSync(join(PROXY_DIR, "claude-proxy.js"), "utf8");
+  assert.match(src, /isWsOriginAllowed\(/, "claude-proxy has no origin door");
+  assert.match(src, /new TokenBucket\(/, "claude-proxy has no rate bucket");
+  assert.match(src, /close\(4029/, "claude-proxy has no capacity refusal");
+  const bodies = messageHandlerBodies(src);
+  const sink = bodies.find((b) => b.includes("enqueueTick"));
+  assert.ok(sink, "no message handler reaches the director sink — fence cannot verify");
+  const consume = sink.indexOf("consume(");
+  assert.notEqual(consume, -1, "the sink is reachable without a rate check");
+  assert.ok(consume < sink.indexOf("enqueueTick"), "the rate check must run BEFORE a tick is enqueued to the paid sink");
 });
