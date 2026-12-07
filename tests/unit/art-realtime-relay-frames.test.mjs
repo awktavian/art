@@ -244,6 +244,10 @@ function loadProxy(relPath, { env = {}, turnUsage = null, beatJson = null } = {}
     logs,
     anthropic,
     wss,
+    // ART-H29: the SIGINT/SIGTERM handlers the proxy registers (the shutdown
+    // walk legs drive them in-process; the mock process.exit throws, which is
+    // itself the proof the walk completed before httpServer.close).
+    signals,
     upstreams: () => instances.filter((w) => String(w.url).startsWith("wss://")),
     connect(overrides = {}) {
       const req = {
@@ -1135,7 +1139,7 @@ test("claude-proxy: the disconnect log carries server.js's metered cost summary,
     "the director's unbilled branch must be server.js's branch shape");
 });
 
-test("both cleanup paths print one pinned Session ended summary shape (standing fence, ART-H28)", () => {
+test("both cleanup paths print one pinned Session ended summary shape (standing fence, ART-H28; shutdown walk, ART-H29)", () => {
   // Source-level: the behavioral leg above proves the lines; this fence keeps
   // them one format when someone edits either file — the template is compared
   // with its expressions normalized away, so identical shape means identical
@@ -1172,4 +1176,157 @@ test("both cleanup paths print one pinned Session ended summary shape (standing 
   // so an error→close double event cannot print the spend twice (or zero).
   assert.ok(clSrc.includes("if (wasLedgered)"),
     "claude-proxy prints its summary without a one-shot ledger guard");
+
+  // ART-H29 (H28 rec 1): the shutdown walks are the same contract. Both files'
+  // shutdown() bodies are compared line-for-line with the per-row end call and
+  // the loop binding normalized away — banner, walk-over-`sessions`, wss.close,
+  // exit(0) on httpServer.close, and the 3000ms exit(1) fallback stay pinned
+  // key-for-key — and each file's row-end call must carry server.js's own
+  // close code and reason, pinned per file so drift in EITHER file reddens
+  // here with "re-read it", not a bent pin. The director's walk must funnel
+  // through the H28 one-shot guard, and neither file may grow a second
+  // summary template: the shutdown path adds the walk, never a new shape.
+  const shutdownBody = (src, name) => {
+    const at = src.search(/^function shutdown\(\) \{/m);
+    assert.notEqual(at, -1, `${name} has no shutdown() function`);
+    let depth = 0;
+    let end = -1;
+    for (let i = src.indexOf("{", at); i < src.length; i += 1) {
+      if (src[i] === "{") depth += 1;
+      else if (src[i] === "}") {
+        depth -= 1;
+        if (depth === 0) { end = i; break; }
+      }
+    }
+    assert.notEqual(end, -1, `${name}: unbalanced shutdown() body`);
+    return src.slice(at, end + 1);
+  };
+  const normalizeShutdown = (body) => body
+    .split("\n").map((l) => l.trim()).filter(Boolean).filter((l) => !l.startsWith("//"))
+    .map((l) => l
+      .replace(/^for \(const .+ of sessions\) \{$/, "WALK;")
+      .replace(/^cleanup\(id, 1001, 'Server shutting down'\);$/, "END_ROW;")
+      .replace(/^record\.endOnce\(1001, 'Server shutting down'\);$/, "END_ROW;"))
+    .join("\n");
+  const svShutdown = shutdownBody(svSrc, "server.js");
+  const clShutdown = shutdownBody(clSrc, "claude-proxy.js");
+  assert.match(svShutdown, /cleanup\(id, 1001, 'Server shutting down'\);/,
+    "server.js's shutdown walk no longer ends rows at 1001 'Server shutting down' — re-read THAT file and mirror its NEW code/reason in the SAME commit, do not fork the fence");
+  assert.equal(normalizeShutdown(clShutdown), normalizeShutdown(svShutdown),
+    "claude-proxy's shutdown() body drifted from server.js's walk shape (banner, per-session walk, wss.close, exit(0), 3000ms fallback) — the two shutdown logging shapes stay pinned key-for-key");
+  assert.match(clSrc, /const endOnce = \(code, reason\) => \{[\s\S]*?sessions\.delete\(sessionId\)[\s\S]*?if \(wasLedgered\) logSessionEnd\(\)[\s\S]*?ws\.close\(code, reason\)/,
+    "claude-proxy's shutdown walk does not funnel each row through the one-shot ledger-drop guard before printing — an error→close→shutdown triple could reprint the spend");
+  for (const [name, src] of [["server.js", svSrc], ["claude-proxy.js", clSrc]]) {
+    assert.equal((src.match(/console\.log\(`\[[^`]*Session ended/g) || []).length, 1,
+      `${name} prints the summary template from more than one site — the shutdown path must route through the guard, not add a shape`);
+  }
+});
+
+// ------------------------------------------- shutdown cost summaries (ART-H29)
+//
+// ART-H28 rec 1, taken verbatim: claude-proxy's shutdown() exits without
+// printing Session ended summaries for its ledger rows, while server.js's
+// shutdown calls cleanup per session so every session's spend lands in stdout
+// before exit. The cure mirrors THAT walk exactly as server.js states it —
+// code 1001, reason 'Server shutting down' — through the SAME one-shot
+// logSessionEnd guard (H28's ledger-drop), so the error→close→shutdown triple
+// still prints exactly once per session. The behavioral legs below and the
+// fence extension above were RED against bcc59a19 (the ART-H28 head): the
+// director's shutdown printed its banner and dropped the ledger silently.
+
+const fireShutdown = (h) => {
+  assert.ok(h.signals.SIGTERM, "proxy registered no SIGTERM handler");
+  let err = null;
+  try { h.signals.SIGTERM(); } catch (e) { err = e; }
+  // The mock's process.exit throws; reaching it proves the walk completed
+  // before httpServer.close — a failure thrown earlier reddens this pin.
+  assert.match(String(err?.message ?? ""), /process\.exit\(0\)/,
+    "shutdown() never reached httpServer.close's process.exit(0) — the walk threw before completing");
+};
+
+test("claude-proxy: shutdown prints one pinned Session ended summary per ledger row (red-first before ART-H29)", async () => {
+  // Reference run: server.js's OWN shutdown walk under the same harness — one
+  // admitted session billed at 40¢, then SIGTERM. This pins what we mirror,
+  // read off THAT file, so a drift there reddens the leg instead of bending it.
+  const sv = loadProxy("realtime-proxy/server.js");
+  const { client: svClient, upstream: svUpstream } = sv.connect();
+  svUpstream.fire("message", Buffer.from(JSON.stringify({
+    type: "response.done",
+    response: { usage: { input_tokens: 100_000, input_token_details: { text_tokens: 100_000 } } } }),
+  ), false); // 100k textIn @ $4/1M = 40¢ < 200¢ cap — a metered row
+  fireShutdown(sv);
+  const svLines = sv.logs.log.filter((l) => l.includes("Session ended"));
+  assert.equal(svLines.length, 1,
+    "server.js's shutdown no longer ends each session with its cost summary — re-read THAT file and mirror its NEW walk in the same commit, do not fork the fence");
+  assert.equal(svClient.closed?.code, 1001, "server.js's shutdown walk no longer closes rows at 1001");
+  assert.equal(svClient.closed?.reason, "Server shutting down", "server.js's shutdown close reason drifted");
+
+  // Director run: two ledger rows outstanding at SIGTERM — one metered 2.7¢
+  // beat, one unbilled. Each must print the pinned line exactly once, read
+  // from its own CostMeter, and close the socket at server.js's code/reason.
+  const cl = loadProxy("realtime-proxy/claude-proxy.js", {
+    env: CLAUDE_ENV,
+    turnUsage: { input_tokens: 5_000, output_tokens: 800 }, // 2.7¢ metered
+    beatJson: BEAT_JSON,
+  });
+  const { client: metered } = cl.connect();
+  metered.fire("message", Buffer.from(SCENE_TICK(1)), false);
+  await flush();
+  const { client: idle } = cl.connect();
+  assert.equal(cl.request({ url: "/stats" }).json.active.length, 2,
+    "precondition: two rows on the ledger when the signal lands");
+  fireShutdown(cl);
+
+  const clLines = cl.logs.log.filter((l) => l.includes("Session ended"));
+  assert.equal(clLines.length, 2,
+    "claude-proxy's shutdown drops its ledger rows silently — server.js prints one summary per session before exit; the director's spend must land in stdout there too");
+  const SUMMARY = /^\[d-\d+\] Session ended — \d+s, \d+↑ \d+↓, \d+\.\d{2}¢ metered over \d+ response\(s\)$|^\[d-\d+\] Session ended — \d+s, \d+↑ \d+↓, nothing billed \(.+\)$/;
+  for (const line of clLines) assert.match(line, SUMMARY,
+    "the shutdown summary is not the pinned cross-proxy format — one grep covers both proxies' logs");
+  assert.ok(clLines.some((l) => /2\.70¢ metered over 1 response\(s\)$/.test(l)),
+    "the metered row's shutdown line must read its own CostMeter (2.7¢, one billed response)");
+  assert.ok(clLines.some((l) => /, 1↑ \d+↓, /.test(l)), "the walk counts frames like every other summary row");
+  assert.ok(clLines.some((l) => /nothing billed \(/.test(l)),
+    "the unbilled row takes the nothing-billed branch — a zero that says 'nothing charged yet'");
+  for (const c of [metered, idle]) {
+    assert.equal(c.closed?.code, 1001,
+      "the director's walk must close each row at the code server.js's walk passes");
+    assert.equal(c.closed?.reason, "Server shutting down",
+      "the director's walk close reason drifted from server.js's");
+  }
+  assert.ok(cl.logs.log.some((l) => l.includes("Shutting down")), "the banner line stays");
+});
+
+test("claude-proxy: the shutdown walk respects the one-shot guard — error→close→shutdown prints once, an empty ledger prints nothing", () => {
+  const cl = loadProxy("realtime-proxy/claude-proxy.js", { env: CLAUDE_ENV });
+  const a = cl.connect().client;
+  const b = cl.connect().client;
+  // Session a: the full triple. error prints once (H28's guard), the transport
+  // close that follows prints nothing, and the shutdown walk must NOT print a
+  // third time for a row the ledger already dropped.
+  a.fire("error", new Error("boom"));
+  a.fire("close");
+  const before = cl.logs.log.filter((l) => l.includes("Session ended"));
+  assert.equal(before.length, 1, "precondition: the error→close pair prints exactly one summary (H28 guard)");
+  const idA = before[0].match(/^\[(d-\d+)\]/)[1];
+  assert.ok(idA && b, "precondition: ids readable, session b still outstanding");
+
+  fireShutdown(cl);
+  const after = cl.logs.log.filter((l) => l.includes("Session ended"));
+  assert.equal(after.length, 2,
+    "shutdown adds exactly one summary — for the row still on the ledger, none for the dropped one");
+  assert.equal(after.filter((l) => l.startsWith(`[${idA}]`)).length, 1,
+    `session ${idA} printed its summary again at shutdown — the walk bypassed the one-shot guard`);
+  const lineB = after.find((l) => !l.startsWith(`[${idA}]`));
+  assert.match(lineB, /^\[d-\d+\] Session ended — \d+s, \d+↑ \d+↓, nothing billed \(.+\)$/,
+    "the outstanding row prints the pinned nothing-billed line at shutdown");
+  assert.equal(b.closed?.code, 1001, "the outstanding row is closed at 1001 by the walk");
+
+  // Empty ledger: a shutdown with no sessions prints no summaries at all —
+  // the walk iterates the ledger, it does not fabricate rows.
+  const empty = loadProxy("realtime-proxy/claude-proxy.js", { env: CLAUDE_ENV });
+  fireShutdown(empty);
+  assert.equal(empty.logs.log.filter((l) => l.includes("Session ended")).length, 0,
+    "an empty ledger printed summaries — the walk must iterate sessions, not mint lines");
+  assert.ok(empty.logs.log.some((l) => l.includes("Shutting down")), "the banner still prints with no rows");
 });
