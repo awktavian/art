@@ -18,6 +18,11 @@
  *     HTTP 403 stays deliberately silent (a probe has no per-client state to
  *     throttle fairly, and the pinned 403 body is the refusal's record —
  *     ART-H32 fence).
+ *   - ART-H33: the rate bucket's clock seam is explicit — the guards
+ *     TokenBucket takes its nowFn third arg here, and Date.now is that
+ *     parameter's own default, so shipped runtime behavior is unchanged.
+ *     The node:vm harness swaps its context Date, so the refill window and
+ *     the census window run on one virtual clock in tests.
  *
  * Environment:
  *   OPENAI_API_KEY       — required
@@ -259,7 +264,14 @@ wss.on('connection', (clientWs, req) => {
   }
 
   const sessionId = `s-${++sessionCounter}`;
-  const bucket = new TokenBucket(RATE_TOKENS_PER_SEC, RATE_BUCKET_MAX);
+  // ART-H33: the bucket is minted with its clock seam EXPLICIT — the shared
+  // guards constructor takes nowFn as its third argument, and Date.now is
+  // that parameter's own default, so the shipped runtime is byte-for-byte
+  // the same clock. The node:vm harness replaces its context Date, which
+  // this call site resolves against, so the harness runs the refill and the
+  // census window below on ONE virtual clock and the rate legs can advance
+  // time instead of sleeping through it (timing-flake class, estate law).
+  const bucket = new TokenBucket(RATE_TOKENS_PER_SEC, RATE_BUCKET_MAX, Date.now);
   // ART-H32: per-session census throttle for the rate door below. The state
   // lives in this closure beside the bucket — never global — so one abusive
   // client cannot silence another session's refusals.

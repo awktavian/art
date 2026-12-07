@@ -61,7 +61,10 @@
  * fence: a per-request probe band has no fair O(1) throttle (per-connection
  * IS unthrottled; a keyed throttle grows unbounded state on attacker-chosen
  * keys), and the byte-pinned 403 body already names the refusal to its
- * caller.
+ * caller. ART-H33 mirrors server.js's clock seam: the bucket is minted with
+ * its nowFn third arg explicit (Date.now — the guards constructor's own
+ * default, so runtime behavior is unchanged), letting the node:vm harness run
+ * refill and census window on one virtual clock.
  */
 
 import { createServer } from 'http';
@@ -337,7 +340,11 @@ wss.on('connection', (ws, req) => {
 
   // Door 3 — per-session token bucket, minted from the shared proxy-guards
   // TokenBucket (server.js RATE_TOKENS_PER_SEC / RATE_BUCKET_MAX budget).
-  const bucket = new TokenBucket(RATE_TOKENS_PER_SEC, RATE_BUCKET_MAX);
+  // ART-H33: the clock seam is explicit (third arg Date.now — the guards
+  // constructor's own default, so production time is unchanged) and mirrors
+  // server.js: the harness's virtual context Date now drives bucket refill
+  // and the census window together, one clock per session.
+  const bucket = new TokenBucket(RATE_TOKENS_PER_SEC, RATE_BUCKET_MAX, Date.now);
   // ART-H32: per-session census throttle for the rate door below — closure
   // state beside the bucket, never global, mirroring server.js.
   let rateRejectPrintedAt = 0;
