@@ -18,6 +18,14 @@
  *   SESSION_COST_CAP     — default $2.00 per session (in cents: 200)
  *   RATE_TOKENS_PER_SEC  — token bucket refill rate (default 10)
  *   RATE_BUCKET_MAX      — max burst tokens (default 30)
+ *   MAX_CLIENT_FRAME_BYTES    — per-frame door for client→upstream frames and
+ *                               the server's transport maxPayload (default 262144,
+ *                               the size lib/realtime-voice.js pins for one audio
+ *                               delta; hard max 8388608)
+ *   MAX_UPSTREAM_FRAME_BYTES  — same for upstream→client frames and the outbound
+ *                               socket's maxPayload (default 1048576; hard max
+ *                               16777216). The ws default is 100 MiB per frame —
+ *                               several times the RAM of the 256 MB fly machine.
  *   ALLOWED_ORIGINS      — comma-separated origins (default: all)
  *   REALTIME_MODEL       — required; the exact OpenAI Realtime model id
  *   REALTIME_PRICE_*     — required; USD per 1M tokens for that model, four
@@ -34,6 +42,7 @@ import { CostMeter } from './cost-meter.js';
 import {
   TokenBucket,
   evaluateHttpCors,
+  evaluateRelayFrame,
   isWsOriginAllowed,
   parseProxyConfig,
   parseRequestUrl,
@@ -61,6 +70,8 @@ const {
   sessionCostCap: SESSION_COST_CAP,
   rateTokensPerSec: RATE_TOKENS_PER_SEC,
   rateBucketMax: RATE_BUCKET_MAX,
+  maxClientFrameBytes: MAX_CLIENT_FRAME_BYTES,
+  maxUpstreamFrameBytes: MAX_UPSTREAM_FRAME_BYTES,
   allowedOrigins: ALLOWED_ORIGINS,
   realtimeModel: REALTIME_MODEL,
   openAiRealtimeUrl: OPENAI_REALTIME_URL,
@@ -174,7 +185,11 @@ const httpServer = createServer((req, res) => {
 // WEBSOCKET SERVER
 // ═══════════════════════════════════════════════════════════════════════════
 
-const wss = new WebSocketServer({ server: httpServer });
+// maxPayload is the transport half of the ART-H23 frame door: ws rejects an
+// oversized frame at the socket (close 1009) instead of buffering it, so the
+// handler below never sees a payload the relay cannot pay for. The handler
+// re-checks with the same policy so the door survives a removed option.
+const wss = new WebSocketServer({ server: httpServer, maxPayload: MAX_CLIENT_FRAME_BYTES });
 
 wss.on('connection', (clientWs, req) => {
   // `null`, not the string 'unknown': a session with no Origin header and one
@@ -232,6 +247,7 @@ wss.on('connection', (clientWs, req) => {
 
   // Open upstream connection to OpenAI
   const upstreamWs = new WebSocket(OPENAI_REALTIME_URL, {
+    maxPayload: MAX_UPSTREAM_FRAME_BYTES,
     headers: {
       'Authorization': `Bearer ${OPENAI_API_KEY}`,
       'OpenAI-Beta': 'realtime=v1',
@@ -266,17 +282,25 @@ wss.on('connection', (clientWs, req) => {
     }));
   });
 
-  upstreamWs.on('message', (data) => {
+  upstreamWs.on('message', (data, isBinary) => {
+    // Per-frame door first (ART-H23): text, valid JSON event, bounded — before
+    // any allocation, parse, metering, or forward. Upstream is the pinned
+    // OpenAI endpoint over TLS, but a frame that violates the protocol is
+    // still junk at this boundary; the session ends rather than absorbs it.
+    const frame = evaluateRelayFrame(data, { isBinary, maxBytes: MAX_UPSTREAM_FRAME_BYTES });
+    if (!frame.adopt) {
+      console.warn(`[${sessionId}] Upstream frame rejected (${frame.violation})`);
+      cleanup(sessionId, 4503, 'Upstream frame rejected');
+      return;
+    }
     if (clientWs.readyState !== WebSocket.OPEN) return;
 
-    const msg = data.toString();
+    const msg = frame.text;
     session.messagesOut++;
 
     // Meter from the upstream `response.done` usage block. Messages without
     // usage cost nothing here because nothing has been billed for them yet.
-    let parsed = null;
-    try { parsed = JSON.parse(msg); } catch { /* non-JSON frame: not billable */ }
-    if (parsed && meter.record(parsed)) {
+    if (meter.record(frame.event)) {
       clientWs.send(JSON.stringify({
         type: 'proxy.session.cost',
         cost_cents: Math.round(meter.cents * 100) / 100,
@@ -311,7 +335,20 @@ wss.on('connection', (clientWs, req) => {
   });
 
   // ─── Client → Upstream ─────────────────────────────────────────────
-  clientWs.on('message', (data) => {
+  clientWs.on('message', (data, isBinary) => {
+    // Per-frame door (ART-H23): only a bounded text JSON event is relayed. The
+    // token bucket counts frames; this is what caps the BYTES each frame may
+    // cost on the operator's OpenAI key. A violation closes the connection —
+    // real clients (lib/realtime-voice.js) send JSON.stringify'd objects only.
+    const frame = evaluateRelayFrame(data, { isBinary, maxBytes: MAX_CLIENT_FRAME_BYTES });
+    if (!frame.adopt) {
+      console.warn(`[${sessionId}] Client frame rejected (${frame.violation})`);
+      clientWs.close(
+        frame.violation === 'oversize' ? 4413 : 4400,
+        frame.violation === 'oversize' ? 'Frame too large' : 'Malformed relay frame',
+      );
+      return;
+    }
     if (upstreamWs.readyState !== WebSocket.OPEN) return;
 
     // Rate limit check
@@ -326,7 +363,7 @@ wss.on('connection', (clientWs, req) => {
     session.messagesIn++;
     // Client frames are not billed here: the upstream `response.done` usage
     // block already accounts for the input tokens they produced.
-    upstreamWs.send(data.toString());
+    upstreamWs.send(frame.text);
   });
 
   clientWs.on('close', () => {

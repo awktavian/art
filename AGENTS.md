@@ -162,7 +162,13 @@ built-in default `gpt-4o-realtime-preview` is no longer on that page, which is w
 default was removed rather than updated.
 
 **Proxy**: `realtime-proxy/server.js` — token bucket rate limiting (10 msg/s, burst 30),
-per-session cost caps ($2 default), max 5 concurrent sessions. Cost is metered from the
+per-session cost caps ($2 default), max 5 concurrent sessions. Every inbound relay frame
+passes a per-frame door before it reaches any sink: text JSON event, bounded —
+`MAX_CLIENT_FRAME_BYTES` (default 256 KiB, the size `lib/realtime-voice.js` pins for one
+audio delta) for client→upstream and `MAX_UPSTREAM_FRAME_BYTES` (default 1 MiB) for
+upstream→client, with the same ceilings set as ws `maxPayload` on both sockets (the library
+default is 100 MiB/frame, several times the fly machine's 256 MB RAM). Claude-proxy ticks
+carry the same door via `MAX_FRAME_BYTES`. Cost is metered from the
 `usage` block on OpenAI's `response.done`, never estimated per message; `/stats` rows
 carry `metered: false` until the first response is billed, so a zero there means
 "nothing charged yet" and not "measured as free". The `project` and `colony` query
