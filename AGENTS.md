@@ -168,8 +168,14 @@ passes a per-frame door before it reaches any sink: text JSON event, bounded —
 audio delta) for client→upstream and `MAX_UPSTREAM_FRAME_BYTES` (default 1 MiB) for
 upstream→client, with the same ceilings set as ws `maxPayload` on both sockets (the library
 default is 100 MiB/frame, several times the fly machine's 256 MB RAM). Claude-proxy ticks
-carry the same door via `MAX_FRAME_BYTES`. Cost is metered from the
-`usage` block on OpenAI's `response.done`, never estimated per message; `/stats` rows
+carry the same door via `MAX_FRAME_BYTES`, the same admission trio (`MAX_SESSIONS` /
+`RATE_*` / `ALLOWED_ORIGINS`, closes 4003/4029), and — since ART-H25 — the same cost cap:
+every director turn's `usage` block (Anthropic's own `input_tokens`/`output_tokens`) is
+metered through the shared `CostMeter` at `CLAUDE_PRICE_TEXT_{IN,OUT}_PER_MTOK`, and a
+session at `SESSION_COST_CAP` cents is cut close **4028** at its next tick, answered on the
+error channel first. Cost is metered from the provider's
+`usage` block — OpenAI's `response.done`, Anthropic's final message — never estimated per
+message; `/stats` rows
 carry `metered: false` until the first response is billed, so a zero there means
 "nothing charged yet" and not "measured as free". The `project` and `colony` query
 params are required — a connection missing either is closed with 4400.
@@ -226,7 +232,9 @@ npm start
 ```
 
 The proxy refuses to start without all six, naming each missing one. The claude
-scene director additionally requires `CLAUDE_DIRECTOR_MODEL`.
+scene director additionally requires `CLAUDE_DIRECTOR_MODEL` and both
+`CLAUDE_PRICE_TEXT_*_PER_MTOK` prices — the same no-default rule: the cap is only
+as real as the prices behind it.
 
 Health: `http://localhost:8766/health`
 Stats: `http://localhost:8766/stats`

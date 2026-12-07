@@ -51,8 +51,24 @@
  * are pins the trio must not disturb, and MAX_FRAME_BYTES stays pinned to
  * AUDIO_DELTA_MAX = 262144 (H23 rec 2 — the door does not widen here).
  *
- * Filed by lane OMNIRATCHET-ART-H23 (frame doors) and extended by lane
- * OMNIRATCHET-ART-H24 (admission trio), 2026-12-06, campaign OMNIRATCHET-1205.
+ * ART-H25 closes the dimension the trio still cannot see: WHAT A SESSION
+ * SPENDS. server.js cuts every session at SESSION_COST_CAP on metered
+ * `response.done` usage (close 4028); claude-proxy carried no cost meter at
+ * all, so an admitted director session could stream Anthropic turns forever.
+ * The cure reuses the existing module — CostMeter gains a recordUsage() door
+ * for a bare usage block (Anthropic reports it on the final message, not on an
+ * OpenAI-named event), fed by operator-set CLAUDE_PRICE_TEXT_{IN,OUT}_PER_MTOK
+ * on the same no-default env-price pattern as REALTIME_PRICE_*, capped by the
+ * SAME SESSION_COST_CAP knob (H24 rec 2: one operator knob governs both
+ * proxies — prices are per-provider facts, budgets are not). A session at the
+ * cap is cut close 4028 at the tick door BEFORE its next scene_tick enqueues,
+ * answered on the error channel scene-director.js already reads first. The
+ * meter legs below were RED against a032d28 (the ART-H24 head); the legit-
+ * beat pin is green before and after.
+ *
+ * Filed by lane OMNIRATCHET-ART-H23 (frame doors), extended by lanes
+ * OMNIRATCHET-ART-H24 (admission trio) and OMNIRATCHET-ART-H25 (cost meter),
+ * 2026-12-07, campaign OMNIRATCHET-1205.
  */
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync, statSync } from "node:fs";
@@ -80,6 +96,23 @@ const BASE_ENV = Object.freeze({
 const CLAUDE_ENV = Object.freeze({
   ANTHROPIC_API_KEY: "sk-ant-test",
   CLAUDE_DIRECTOR_MODEL: "claude-opus-5-5",
+  // ART-H25: operator-set prices, the CLAUDE_* siblings of REALTIME_PRICE_*.
+  // Every claude-proxy leg runs with these present; the config leg below is
+  // the one that pins they are REQUIRED to start.
+  CLAUDE_PRICE_TEXT_IN_PER_MTOK: "3",
+  CLAUDE_PRICE_TEXT_OUT_PER_MTOK: "15",
+});
+
+// A well-formed director beat: what streamTurn must hand back for runTick to
+// commit history and answer beat_complete (the mock below injects it as the
+// stream's text). The H23/H24 pins never needed a parseable beat; the cost-
+// meter pins do — "a normal beat still completes under the cap".
+const BEAT_JSON = JSON.stringify({
+  scene_beat: "Willie whistles at the helm; Pete glares from the wheelhouse.",
+  actions: [{ character: "willie", action: "whistle", emotion: "happy", dialogue: null }],
+  audio_cues: ["whistle"],
+  title_card: null,
+  camera: null,
 });
 
 // ---------------------------------------------------------------- harness
@@ -140,8 +173,12 @@ function makeWsMocks() {
 /**
  * Load realtime-proxy/server.js or claude-proxy.js in a vm with mock network
  * modules and the REAL cost-meter/proxy-guards. Returns the wiring handles.
+ * `turnUsage` (ART-H25) is the usage block the mocked Anthropic stream reports
+ * on its final message; null keeps turns unmetered, exactly as the SDK reports
+ * for a stream that never finished. `beatJson` is what the stream emits as
+ * text, so runTick can complete a beat end to end.
  */
-function loadProxy(relPath, { env = {} } = {}) {
+function loadProxy(relPath, { env = {}, turnUsage = null, beatJson = null } = {}) {
   const src = readFileSync(resolve(REPO, relPath), "utf8");
   const logs = { log: [], warn: [], error: [] };
   const { FakeWebSocket, FakeWebSocketServer, instances, servers } = makeWsMocks();
@@ -152,7 +189,17 @@ function loadProxy(relPath, { env = {} } = {}) {
       return {
         stream: (opts) => {
           anthropic.turns.push(opts);
-          return { on() {}, finalMessage: async () => ({ id: "msg_test" }) };
+          return {
+            on(event, handler) {
+              // Synchronous text emission: the proxy accumulates the beat in
+              // the 'text' handler, like the real SDK streaming does.
+              if (event === "text" && typeof beatJson === "string") handler(beatJson);
+            },
+            finalMessage: async () => ({
+              id: "msg_test",
+              ...(turnUsage ? { usage: turnUsage } : {}),
+            }),
+          };
         },
       };
     }
@@ -313,7 +360,7 @@ test("parseProxyConfig mints per-frame ceilings sized to the real client, and re
 });
 
 test("parseClaudeProxyConfig mints a director frame ceiling (red before the door)", () => {
-  const base = { ANTHROPIC_API_KEY: "sk-ant-test", CLAUDE_DIRECTOR_MODEL: "claude-opus-5-5" };
+  const base = { ...CLAUDE_ENV };
   const good = Guards.parseClaudeProxyConfig(base);
   assert.equal(good.ok, true);
   assert.equal(good.config.maxFrameBytes, 262144);
@@ -596,4 +643,143 @@ test("claude-proxy.js carries all three admission doors between the frame door a
   const consume = sink.indexOf("consume(");
   assert.notEqual(consume, -1, "the sink is reachable without a rate check");
   assert.ok(consume < sink.indexOf("enqueueTick"), "the rate check must run BEFORE a tick is enqueued to the paid sink");
+});
+
+// ------------------------------------------- claude-proxy cost meter (ART-H25)
+
+test("CostMeter.recordUsage meters a bare provider usage block — the shape Anthropic reports on its final message (red before the meter)", () => {
+  const { CostMeter } = CostMeterModule;
+  assert.equal(typeof CostMeter.prototype.recordUsage, "function",
+    "cost-meter exposes recordUsage — claude-proxy must feed the SAME module, not a parallel meter");
+
+  const m = new CostMeter({ textIn: 3, textOut: 15, audioIn: 0, audioOut: 0 });
+  assert.equal(m.metered, false, "recordUsage is absent or the meter is not inert at zero");
+
+  // 100k in at $3/1M = 30¢; 10k out at $15/1M = 15¢ → 45¢ metered, real numbers only.
+  assert.equal(m.recordUsage({ input_tokens: 100_000, output_tokens: 10_000 }), true);
+  assert.equal(m.metered, true);
+  assert.equal(m.responses, 1);
+  assert.equal(Math.round(m.cents * 100) / 100, 45);
+  assert.deepEqual(m.tokens, { textIn: 100_000, textOut: 10_000, audioIn: 0, audioOut: 0 });
+
+  // accumulate across turns — a session spends, it is not re-priced from zero
+  assert.equal(m.recordUsage({ input_tokens: 100_000, output_tokens: 10_000 }), true);
+  assert.equal(Math.round(m.cents * 100) / 100, 90);
+
+  // junk usage blocks are inert, never charged a default (same door record() runs)
+  for (const junk of [null, undefined, {}, [], "usage", 42,
+    { input_tokens: "many" }, { output_tokens: -5 }, {}]) {
+    const m2 = new CostMeter({ textIn: 3, textOut: 15, audioIn: 0, audioOut: 0 });
+    assert.equal(m2.recordUsage(junk), false, `recordUsage must ignore ${JSON.stringify(junk)}`);
+    assert.equal(m2.cents, 0);
+    assert.equal(m2.metered, false);
+  }
+
+  // record() (the OpenAI event door) now delegates: unchanged behavior, one path
+  const viaEvent = new CostMeter({ textIn: 3, textOut: 15, audioIn: 0, audioOut: 0 });
+  assert.equal(viaEvent.record({ type: "response.done", usage: { input_tokens: 100_000 } }), true);
+  assert.equal(Math.round(viaEvent.cents * 100) / 100, 30);
+  assert.equal(viaEvent.record({ type: "message_delta", usage: { output_tokens: 999_999 } }), false,
+    "the event door stays: only response.done bills through record()");
+});
+
+test("claude-proxy: parseClaudeProxyConfig requires CLAUDE_* prices and mints the cap from the SHARED SESSION_COST_CAP knob (red before the meter)", () => {
+  const good = Guards.parseClaudeProxyConfig(CLAUDE_ENV);
+  assert.equal(good.ok, true);
+  assert.equal(good.config.sessionCostCap, 200,
+    "director sessions must default to the server.js SESSION_COST_CAP budget");
+  // H24 rec 2: one operator knob governs both proxies — same name, same default.
+  assert.equal(Guards.parseProxyConfig(BASE_ENV).config.sessionCostCap, good.config.sessionCostCap);
+  assert.deepEqual(good.config.prices, { textIn: 3, textOut: 15, audioIn: 0, audioOut: 0 },
+    "prices reach the meter in CostMeter shape; the director has no audio modality, so those legs are 0");
+
+  const tuned = Guards.parseClaudeProxyConfig({ ...CLAUDE_ENV, SESSION_COST_CAP: "5" });
+  assert.equal(tuned.ok, true);
+  assert.equal(tuned.config.sessionCostCap, 5);
+
+  // prices are required, like REALTIME_PRICE_*: a zero-price meter would
+  // "enforce" a cap at 0¢ forever and call it metered.
+  for (const key of ["CLAUDE_PRICE_TEXT_IN_PER_MTOK", "CLAUDE_PRICE_TEXT_OUT_PER_MTOK"]) {
+    const absent = Guards.parseClaudeProxyConfig({
+      ANTHROPIC_API_KEY: "sk-ant-test",
+      CLAUDE_DIRECTOR_MODEL: "claude-opus-5-5",
+      ...(key === "CLAUDE_PRICE_TEXT_OUT_PER_MTOK" ? { CLAUDE_PRICE_TEXT_IN_PER_MTOK: "3" } : {}),
+    });
+    assert.equal(absent.ok, false, `${key} unset must refuse startup`);
+    assert.ok(absent.missing.some((e) => e.startsWith(key)), `${key} not named in missing list`);
+
+    for (const badVal of ["-1", "abc", ""]) {
+      const junk = Guards.parseClaudeProxyConfig({ ...CLAUDE_ENV, [key]: badVal });
+      assert.equal(junk.ok, false, `${key}=${badVal} must fail validation`);
+      assert.ok(junk.missing.some((e) => e.startsWith(key)), `${key}=${badVal} not named in missing list`);
+    }
+  }
+
+  const junkCap = Guards.parseClaudeProxyConfig({ ...CLAUDE_ENV, SESSION_COST_CAP: "nope" });
+  assert.equal(junkCap.ok, false);
+  assert.ok(junkCap.missing.some((e) => e.startsWith("SESSION_COST_CAP")));
+});
+
+test("claude-proxy: a session at the metered cap is cut close 4028 BEFORE the next tick enqueues (red before the meter)", async () => {
+  const h = loadProxy("realtime-proxy/claude-proxy.js", {
+    env: { ...CLAUDE_ENV, SESSION_COST_CAP: "1" },
+    turnUsage: { input_tokens: 100_000, output_tokens: 10_000 }, // 45¢ metered ≥ 1¢ cap
+    beatJson: BEAT_JSON,
+  });
+  const { client } = h.connect();
+
+  // The beat that crossed the cap COMPLETS — the cap cuts the next tick, it
+  // never beheads the turn already paid for.
+  client.fire("message", Buffer.from(SCENE_TICK(1)), false);
+  await flush();
+  assert.equal(h.anthropic.turns.length, 1);
+  assert.ok(client.sent.some((s) => s.includes("beat_complete")), "the crossing beat was truncated");
+  assert.equal(client.closed, null);
+
+  // The NEXT tick dies at the door: answered on the error channel, closed 4028,
+  // and the Anthropic request builder never sees it.
+  client.fire("message", Buffer.from(SCENE_TICK(2)), false);
+  await flush();
+  assert.equal(client.closed?.code, 4028, "an over-cap director session kept streaming on the operator's key");
+  assert.equal(h.anthropic.turns.length, 1, "an over-cap tick reached the paid sink");
+  const notice = client.sent.map((s) => { try { return JSON.parse(s); } catch { return null; } })
+    .find((m) => m && m.type === "error" && m.message.includes("cost limit"));
+  assert.ok(notice, "the cap must answer on the error channel scene-director.js reschedules from");
+  assert.ok(notice.cost_cents >= notice.limit_cents, "the refusal must carry the metered numbers");
+});
+
+test("claude-proxy: a normal beat under the cap still completes, and the next tick still directs (pin)", async () => {
+  const h = loadProxy("realtime-proxy/claude-proxy.js", {
+    env: CLAUDE_ENV, // default cap 200¢
+    turnUsage: { input_tokens: 5_000, output_tokens: 800 }, // 2.7¢ per turn
+    beatJson: BEAT_JSON,
+  });
+  const { client } = h.connect();
+  for (const n of [1, 2]) {
+    client.fire("message", Buffer.from(SCENE_TICK(n)), false);
+    await flush();
+  }
+  assert.equal(h.anthropic.turns.length, 2, "a session 1.35¢ into a 200¢ cap was cut");
+  assert.ok(client.sent.some((s) => s.includes("beat_complete")));
+  assert.equal(client.closed, null);
+});
+
+test("claude-proxy.js meters through the shared CostMeter and doors the cap before the sink (standing fence, ART-H25)", () => {
+  const src = readFileSync(join(PROXY_DIR, "claude-proxy.js"), "utf8");
+  assert.match(src, /import\s*\{[^}]*\bCostMeter\b[^}]*\}\s*from\s*['"]\.\/cost-meter\.js['"]/,
+    "claude-proxy does not import the shared CostMeter — a second meter is a parallel mechanism");
+  assert.match(src, /new CostMeter\(/, "claude-proxy has no cost meter");
+  assert.match(src, /\.recordUsage\(/, "claude-proxy does not meter the usage block its turns report");
+  assert.match(src, /close\(4028/, "claude-proxy has no cost-cap refusal");
+  // no invented numbers in the proxy itself (the H22 estimateCostCents class)
+  assert.ok(!/estimateCost|0\.3\b.*cent|cents\s*=\s*[^=]*\+\s*0\./.test(src),
+    "claude-proxy re-introduces an estimated-cost mechanism");
+
+  const bodies = messageHandlerBodies(src);
+  const sink = bodies.find((b) => b.includes("enqueueTick"));
+  assert.ok(sink, "no message handler reaches the director sink — fence cannot verify");
+  const cap = sink.search(/meter\.cents\s*>=/);
+  assert.notEqual(cap, -1, "the sink is reachable without a cost-cap check");
+  assert.ok(cap < sink.indexOf("consume("), "the cost door must run before a doomed tick spends a rate token");
+  assert.ok(cap < sink.indexOf("enqueueTick"), "the cost door must run BEFORE the tick enqueues to the paid sink");
 });

@@ -1,12 +1,15 @@
 /**
- * CostMeter — session cost from OpenAI's own usage block.
+ * CostMeter — session cost from the provider's own usage block.
  *
  * Extracted from server.js so it can be exercised without a live upstream, an
- * API key, or a listening socket. server.js imports it; there is no second copy.
+ * API key, or a listening socket. Both proxies import it (server.js via
+ * record() on OpenAI `response.done` events, claude-proxy.js via recordUsage()
+ * on the usage block the Anthropic SDK reports on a stream's final message);
+ * there is no second copy and no second meter.
  */
 
 // ═══════════════════════════════════════════════════════════════════════════
-// COST METERING — from OpenAI's own usage block, never estimated
+// COST METERING — from the provider's own usage block, never estimated
 // ═══════════════════════════════════════════════════════════════════════════
 //
 // This used to be `estimateCostCents(msg)`: 0.3¢ per audio delta, 0.1¢ per
@@ -24,9 +27,13 @@
 //   }
 //
 // CostMeter accumulates those, priced by the REALTIME_PRICE_* environment for
-// the configured model. Until the first `response.done` arrives a session's
-// metered cost is 0 because nothing has been billed yet — that is a fact, not
-// a placeholder, and `metered` on each stats row says so explicitly.
+// the configured model. The Anthropic Messages API reports the same two
+// aggregate fields (input_tokens / output_tokens, no modality split) on the
+// final message of a stream; claude-proxy.js feeds that block to recordUsage()
+// directly, priced by the CLAUDE_PRICE_* environment — one accumulation path,
+// one price model, two event shapes. Until the first billed usage arrives a
+// session's metered cost is 0 because nothing has been billed yet — that is a
+// fact, not a placeholder, and `metered` on each stats row says so explicitly.
 
 const PRICE_KEYS = ['textIn', 'textOut', 'audioIn', 'audioOut'];
 
@@ -78,12 +85,23 @@ class CostMeter {
   }
 
   /**
-   * Record an upstream message. Returns true when it carried real usage.
-   * Anything without a usage block contributes nothing — no invented charge.
+   * Record an upstream OpenAI message. Returns true when it carried real usage.
+   * Anything without a `response.done` event or a usage block contributes
+   * nothing — no invented charge. The arithmetic lives in recordUsage().
    */
   record(parsed) {
     if (!parsed || typeof parsed !== 'object' || parsed.type !== 'response.done') return false;
-    const usage = parsed.response?.usage ?? parsed.usage;
+    return this.recordUsage(parsed.response?.usage ?? parsed.usage);
+  }
+
+  /**
+   * Record a bare usage block — the shape the Anthropic Messages SDK reports on
+   * a stream's final message ({ input_tokens, output_tokens }, no modality
+   * split, so both aggregates price as text). Fails closed like record(): a
+   * non-object, an empty block, or one whose token fields are all missing,
+   * non-numeric or negative bills nothing.
+   */
+  recordUsage(usage) {
     if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return false;
 
     const input = splitModalityTokens(usage.input_token_details, usage.input_tokens);
