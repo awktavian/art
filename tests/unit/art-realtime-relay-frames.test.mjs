@@ -1562,6 +1562,33 @@ test("both proxies print their pinned surrounding lines end to end — identity 
 // relay's protocol (project/colony params the director's protocol never
 // defines), not an env knob, so there is no knob to name — grepping 'reject'
 // now counts every refusal the pair makes.
+//
+// ART-H32 extends this SAME band to the two refusals H31 left open (its recs
+// 1+2, paired as one closure), deciding them separately:
+//
+// (C) CENSUS the rate door — with a throttle. A refused tick/frame answers on
+// the wire (relay 'proxy.rate_limited', director the error channel) and printed
+// nothing; the H31 operator-value argument extends (a rate-limited client was
+// invisible in stdout). But rate refusals are per-FRAME, not per-session, so
+// the line is guarded once per refill window per session: the window is the
+// SAME quantity the client is handed (retry_after_ms = ceil(1000 /
+// RATE_TOKENS_PER_SEC) — the bucket's own refill quantum), and the throttle
+// state is a closure local beside each bucket, never a global — one abusive
+// client cannot silence another's refusals. The flood bound is proven by
+// execution (40 frames into a 2-token bucket print exactly one line) and the
+// throttle mechanism is fence-visible (one declaration + one guard per file).
+//
+// (D) PIN the HTTP 403 probe door silent. It fails the census test on its own
+// terms: the probe band has no session and no bucket, so per-connection
+// throttling is impossible (one request IS one connection — that is an
+// unthrottled line), a keyed throttle (per ip, per Origin) grows unbounded
+// state on attacker-chosen keys, and an unthrottled line hands any GET /health
+// with a bogus Origin a stdout-flood primitive on the deployed relay. The
+// refusal already names itself to the caller — the 403 body
+// '{"error":"Origin not allowed"}' is the ART-H26/H27 byte-pinned response —
+// and probes are not the countable session population the census exists for.
+// H30's PIN branch is the precedent. Flipping this pin means landing a fair
+// throttle design AND both body pins AND this fence in ONE commit.
 
 /**
  * Every console.log/warn/error statement in `src` whose text contains `needle`,
@@ -1610,6 +1637,29 @@ function bandConsoleStatements(src, needle) {
   return out;
 }
 
+/**
+ * ART-H32: the disallowed-Origin 403 door, brace-matched from its single
+ * marker in each file. Returned so the fence can pin the block's SILENCE
+ * (no console token inside) and the door's uniqueness (evaluateHttpCors stays
+ * the one gate — H26).
+ */
+function corsRejectBlock(src, name) {
+  const marker = "if (!cors.allowed) {";
+  const at = src.indexOf(marker);
+  assert.notEqual(at, -1, `${name}: the shared evaluateHttpCors 403 door vanished — the single-gate shape is a fence (ART-H26/H32)`);
+  assert.equal(src.indexOf(marker, at + 1), -1,
+    `${name}: a second disallowed-Origin 403 door appeared — evaluateHttpCors must stay the one gate (ART-H26, pinned by ART-H32)`);
+  let depth = 0;
+  for (let i = at + marker.length - 1; i < src.length; i += 1) {
+    if (src[i] === "{") depth += 1;
+    else if (src[i] === "}") {
+      depth -= 1;
+      if (depth === 0) return src.slice(at, i + 1);
+    }
+  }
+  assert.fail(`${name}: unbalanced braces at the 403 door — the fence cannot read it`);
+}
+
 test("error/reject band shapes are pinned per-pair and the refusal census is one shared format (standing fence, ART-H31)", () => {
   const svSrc = readFileSync(join(PROXY_DIR, "server.js"), "utf8");
   const clSrc = readFileSync(join(PROXY_DIR, "claude-proxy.js"), "utf8");
@@ -1625,19 +1675,22 @@ test("error/reject band shapes are pinned per-pair and the refusal census is one
     return sites;
   };
 
-  // ── decision B: the refusal census, shared byte-for-byte across the pair ──
-  // Source order in both files: doors first, cap cut last.
+  // ── decisions B + C: the refusal census, shared byte-for-byte across the pair ──
+  // Source order in both files: doors first, then the cap cut, then the rate
+  // door (ART-H32 added it last, and it prints last in each message handler).
   const SV_REJECT = [
     'console.warn(`[reject] ${} (${}) omitted required query param(s): ${}`)',
     'console.warn(`[reject] ${} (${}) origin not allowed (4003, ALLOWED_ORIGINS)`)',
     'console.warn(`[reject] ${} (${}) at capacity ${}/${} (4029, MAX_SESSIONS)`)',
     'console.warn(`[reject] ${} cost limit reached (4028, SESSION_COST_CAP)`)',
+    'console.warn(`[reject] ${} rate limited (retry ${}ms, RATE_TOKENS_PER_SEC)`)',
   ];
   const svReject = pinSites(svSrc, "[reject] ", SV_REJECT, "server.js");
   const clReject = pinSites(clSrc, "[reject] ", SV_REJECT.slice(1), "claude-proxy.js");
-  // The director's three census lines are the relay's three unified lines,
-  // canon-equal — one grep format counts every 4003/4029/4028 refusal on both
-  // proxies. The relay's 4400 line has no director counterpart: its door is
+  // The director's four census lines are the relay's four unified lines,
+  // canon-equal — one grep format counts every 4003/4029/4028/rate refusal on
+  // both proxies (the rate door added by ART-H32, decision C). The relay's 4400
+  // line has no director counterpart: its door is
   // the relay's required query params, which the director's protocol does not
   // define (the H30 identity-payload rationale, one door deeper).
   assert.deepEqual(clReject.map((s) => s.canon), SV_REJECT.slice(1),
@@ -1647,7 +1700,7 @@ test("error/reject band shapes are pinned per-pair and the refusal census is one
 
   // Raw-field discipline (ART-H30 lineage) on the shared lines:
   for (const [name, sites] of [["server.js", svReject.slice(1)], ["claude-proxy.js", clReject]]) {
-    const [originSite, capacitySite, costSite] = sites;
+    const [originSite, capacitySite, costSite, rateSite] = sites;
     for (const st of [originSite, capacitySite]) {
       assert.ok(st.raw.includes("${ip ?? '(no client address)'}") && st.raw.includes("${origin ?? '(no Origin header)'}"),
         `${name}: a pre-admission census line dropped the raw fallback literals — refusals name the socket exactly like the relay's existing refusal line does (ART-H31)`);
@@ -1658,6 +1711,12 @@ test("error/reject band shapes are pinned per-pair and the refusal census is one
       `${name}: the 4029 census lost its capacity read — both files check the door before the add, so this read is honest on each side (ART-H31)`);
     assert.ok(costSite.raw.includes("${sessionId}") && !/sessions\.size|project:|colony:/.test(costSite.raw),
       `${name}: the 4028 census keys the session it cut — nothing more, nothing less (ART-H31)`);
+    // ART-H32 decision C: the rate census keys its session like the 4028 line
+    // and names exactly one knob — the refill rate the window is computed from.
+    assert.ok(rateSite.raw.includes("${sessionId}") && rateSite.raw.includes("RATE_TOKENS_PER_SEC"),
+      `${name}: the rate census no longer keys its session and names its knob — one shared format with the other refusal lines (ART-H32)`);
+    assert.ok(!/sessions\.size|ALLOWED_ORIGINS|SESSION_COST_CAP|MAX_SESSIONS|origin/i.test(rateSite.raw),
+      `${name}: the rate census grew another door's fields — it names RATE_TOKENS_PER_SEC only (ART-H32)`);
   }
 
   // ── decision A: the error and frame-reject pairs, pinned as differing ──
@@ -1704,10 +1763,37 @@ test("error/reject band shapes are pinned per-pair and the refusal census is one
   // silently, or a census line duplicated, reddens here (H30's
   // exactly-one-print-site-per-noun clause, carried onto the refusal band).
   for (const [name, src] of [["server.js", svSrc], ["claude-proxy.js", clSrc]]) {
-    for (const tag of ["(4003, ALLOWED_ORIGINS)", "(4029, MAX_SESSIONS)", "(4028, SESSION_COST_CAP)"]) {
+    for (const tag of ["(4003, ALLOWED_ORIGINS)", "(4029, MAX_SESSIONS)", "(4028, SESSION_COST_CAP)", "rate limited (retry "]) {
       assert.equal(bandConsoleStatements(src, tag).length, 1,
-        `${name}: '${tag}' is not printed from exactly one census site — refusals stay countable and un-forked (ART-H31)`);
+        `${name}: '${tag}' is not printed from exactly one census site — refusals stay countable and un-forked (ART-H31, rate tag carried by ART-H32)`);
     }
+  }
+
+  // ── ART-H32 decision C: the throttle mechanism itself, fence-visible ──
+  // The rate line is the one census print that repeats per frame, so its
+  // once-per-window guard is part of the pinned shape — deleting the guard
+  // turns the census into a flood primitive, and that is a fence move, not a
+  // drive-by. One declaration + one guard per file; the window rides on the
+  // SAME retryAfterMs quantity the wire answer carries (no new knob, no fork).
+  for (const [name, src] of [["server.js", svSrc], ["claude-proxy.js", clSrc]]) {
+    assert.equal((src.match(/let rateRejectPrintedAt = 0;/g) || []).length, 1,
+      `${name}: the per-session rate census throttle vanished or duplicated — the state lives in the connection closure beside the bucket so one abusive client cannot silence another's refusals (ART-H32)`);
+    assert.equal((src.match(/if \(now - rateRejectPrintedAt >= retryAfterMs\) \{/g) || []).length, 1,
+      `${name}: the rate census left its once-per-window guard — an unthrottled [reject] rate line floods stdout under a chatty client (ART-H32)`);
+    assert.equal((src.match(/const retryAfterMs = Math\.ceil\(1000 \/ RATE_TOKENS_PER_SEC\);/g) || []).length, 1,
+      `${name}: the rate window is no longer the one quantity shared with the wire answer — retry_after_ms and the census name the same bucket quantum (ART-H32)`);
+  }
+
+  // ── ART-H32 decision D: the HTTP 403 probe door is pinned SILENT ──
+  // See the band comment above for the rationale (no fair O(1) throttle exists
+  // for a per-request surface; the pinned 403 body is the refusal's record).
+  // The silence is mechanical: zero console tokens inside the reject block,
+  // exactly one reject block per file, and the behavioral leg proves a refused
+  // probe prints nothing while its body stays byte-identical to H26/H27.
+  for (const [name, src] of [["server.js", svSrc], ["claude-proxy.js", clSrc]]) {
+    const block = corsRejectBlock(src, name);
+    assert.ok(!block.includes("console."),
+      `${name}: the disallowed-Origin 403 grew a console line — ART-H32 PINNED the probe band silent; flipping it means a fair throttle design AND the H26/H27 body pins AND this fence in ONE commit, re-read the band rationale, do not bend the pin`);
   }
 });
 
@@ -1863,4 +1949,88 @@ test("both proxies answer every formerly silent refusal with one shared census l
   assert.ok(svU2.logs.log.some((l) => l === "[s-1] Upstream closed: 1006 gone"),
     "the relay-only upstream close line keeps its pinned shape (ART-H31)");
   assert.equal(svU2c.closed?.code, 4500);
+});
+
+test("the rate door prints one throttled census line per window; the 403 probe door stays silent (ART-H32)", async () => {
+  const OK_ORIGIN = "https://awktavian.github.io";
+  const EVIL_ORIGIN = "https://evil.example";
+
+  // ── decision C: the rate refusal, censused and flood-bound by execution ──
+  // RATE_BUCKET_MAX=2 (an env read both configs already honor — no new knob,
+  // un-forked) keeps the burst small: a handful of frames admitted, the rest of
+  // a tight SYNCHRONOUS 40-frame loop refused inside one window. The bound:
+  // that flood prints exactly ONE census line.
+  const sv = loadProxy("realtime-proxy/server.js", { env: { ...BASE_ENV, RATE_BUCKET_MAX: "2" } });
+  const { client: svc } = sv.connect();
+  const frame = JSON.stringify({ type: "input_audio_buffer.append", audio: "AAAA" });
+  for (let i = 0; i < 40; i += 1) svc.fire("message", Buffer.from(frame), false);
+  assert.equal(sv.logs.warn.length, 1,
+    "40 frames into a 2-token bucket printed something other than exactly ONE rate census line — the once-per-window throttle is the whole reason the per-frame band could join the census (ART-H32)");
+  const svRate = sv.logs.warn[0];
+  assert.equal(svRate, "[reject] s-1 rate limited (retry 100ms, RATE_TOKENS_PER_SEC)",
+    "the relay's rate census line moved off the shared format — (retry <window>ms, RATE_TOKENS_PER_SEC) names what the client is told AND the knob that sets it (ART-H32, H31's format extended)");
+  assert.ok(svc.sent.filter((s) => s.includes('"proxy.rate_limited"')).length >= 30,
+    "each refused frame still gets its wire answer — the census supplements the protocol, it does not replace it (ART-H31 doctrine carried to the rate door)");
+  assert.equal(sv.logs.log.filter((l) => l.includes("Client connected")).length, 1,
+    "a rate-refused client prints one accept line — refusing frames never counts as refusing (or duplicating) the session (ART-H31 floor)");
+
+  // The throttle is once per WINDOW, not once per session: after the refill
+  // window elapses the next refusal prints again — and the flood inside that
+  // new window is again exactly one line.
+  await new Promise((r) => setTimeout(r, 150));
+  for (let i = 0; i < 10; i += 1) svc.fire("message", Buffer.from(frame), false);
+  assert.equal(sv.logs.warn.length, 2,
+    "the rate throttle silenced the SECOND window too — the guard is per refill window (ART-H32)");
+  assert.equal(sv.logs.warn[1], svRate, "the second-window line is the same pinned shape");
+  for (let i = 0; i < 20; i += 1) svc.fire("message", Buffer.from(frame), false);
+  assert.equal(sv.logs.warn.length, 2, "the flood inside the second window still prints exactly one line (ART-H32 bound)");
+
+  const cl = loadProxy("realtime-proxy/claude-proxy.js", {
+    env: { ...CLAUDE_ENV, RATE_BUCKET_MAX: "2" },
+    beatJson: BEAT_JSON,
+  });
+  const { client: clc } = cl.connect();
+  for (let n = 1; n <= 40; n += 1) clc.fire("message", Buffer.from(SCENE_TICK(n)), false);
+  assert.equal(cl.logs.warn.length, 1,
+    "the director's rate flood printed something other than exactly one census line (ART-H32)");
+  assert.equal(cl.logs.warn[0], "[reject] d-1 rate limited (retry 100ms, RATE_TOKENS_PER_SEC)",
+    "the director's rate census line moved off the shared format (ART-H32)");
+  assert.equal(cl.logs.warn[0].replace("[reject] d-1", "[reject] s-1"), svRate,
+    "the same rate refusal reads DIFFERENTLY across the pair — decision C extends H31's one grep format to the rate door, modulo the session id it keys");
+  assert.ok(clc.sent.filter((s) => s.includes("rate limited — director tick budget exhausted")).length >= 30,
+    "the error-channel answer still goes out per refused tick — 'the bucket answers, not silence' (H24) is untouched by the census");
+  await flush();
+  clc.fire("close");
+
+  // ── decision D: the 403 probe door refuses without a word ──
+  for (const [name, rel, env] of [
+    ["server.js", "realtime-proxy/server.js", { ...BASE_ENV, ALLOWED_ORIGINS: OK_ORIGIN }],
+    ["claude-proxy.js", "realtime-proxy/claude-proxy.js", { ...CLAUDE_ENV, ALLOWED_ORIGINS: OK_ORIGIN }],
+  ]) {
+    const h = loadProxy(rel, { env });
+    const marks = { log: h.logs.log.length, warn: h.logs.warn.length, error: h.logs.error.length };
+    for (const url of ["/health", "/stats"]) {
+      const r = h.request({ url, headers: { origin: EVIL_ORIGIN } });
+      assert.equal(r.status, 403, `${name}: a disallowed-Origin ${url} probe did not hit the shared 403 door (H26 gate)`);
+      assert.equal(r.body, '{"error":"Origin not allowed"}',
+        `${name}: the 403 body moved — ART-H26/H27 pinned it and ART-H32 keeps the response the ONLY record of this refusal`);
+    }
+    assert.equal(h.logs.warn.length, marks.warn,
+      `${name}: the disallowed-Origin 403 PRINTED — ART-H32 PINNED the probe band silent; a census here needs a fair per-victim throttle design, not a drive-by line (see the band rationale)`);
+    assert.equal(h.logs.log.length, marks.log, `${name}: a refused probe printed to stdout — the 403 is deliberate silence (ART-H32)`);
+    assert.equal(h.logs.error.length, marks.error, `${name}: a refused probe printed on the error channel (ART-H32)`);
+    // the admitted doors are silent too — refusals and admissions differ by the
+    // census bracket alone, and a probe earns neither.
+    assert.equal(h.request({ url: "/health", headers: { origin: OK_ORIGIN } }).status, 200);
+    assert.equal(h.request({ url: "/health" }).status, 200, "origin-less probes stay reachable — the H26 gate is untouched (ART-H32)");
+    assert.equal(h.logs.warn.length, marks.warn, `${name}: an allowed probe printed`);
+    assert.equal(h.logs.log.length, marks.log, `${name}: an allowed probe printed`);
+    if (name === "server.js") {
+      assert.equal(h.request({ url: "/stats", headers: { origin: OK_ORIGIN } }).json.active.length, 0,
+        "no probe touched the session ledger — /stats stays 0 (ART-H31 floor)");
+    } else {
+      assert.equal(h.request({ url: "/health", headers: { origin: OK_ORIGIN } }).json.sessions, 0,
+        "no probe touched the director ledger — /health stays 0 (ART-H31 floor)");
+    }
+  }
 });
