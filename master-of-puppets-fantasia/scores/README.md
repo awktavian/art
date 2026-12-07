@@ -2,7 +2,11 @@
 
 ## Score Files
 
-| File | Description | Size |
+The canonical score files live in [`mop/`](../../mop/) alongside the live
+player page; the byte-identical copies formerly kept here were removed
+(2026-12-07 dedup) so the tree carries one copy of ~20 MB of score data.
+
+| File (in `mop/`) | Description | Size |
 |------|-------------|------|
 | `master_of_puppets_full_score.pdf` | Full orchestral score (157 pages) | 12.3 MB |
 | `master_of_puppets_full_score_annotated.musicxml` | MusicXML 4.0 with performance markings | 7.8 MB |
