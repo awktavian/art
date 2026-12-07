@@ -16,14 +16,22 @@
  *   CLAUDE_PROXY_PORT    — default 8767
  *   MAX_FRAME_BYTES      — per-frame door + transport maxPayload for inbound
  *                          scene_tick frames (default 262144; hard max 8388608)
+ *   MAX_SESSIONS         — concurrent director sessions (default 5; ART-H24)
+ *   RATE_TOKENS_PER_SEC  — tick rate per session (default 10; ART-H24)
+ *   RATE_BUCKET_MAX      — burst per session (default 30; ART-H24)
+ *   ALLOWED_ORIGINS      — comma-separated origins (default: all; ART-H24).
+ *                          Same budget as server.js: each proxy caps its own
+ *                          fan-out to its own paid sink.
  */
 
 import { createServer } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import Anthropic from '@anthropic-ai/sdk';
 import {
+  TokenBucket,
   createDirectorSession,
   evaluateRelayFrame,
+  isWsOriginAllowed,
   parseClaudeProxyConfig,
   parseRequestUrl,
 } from './proxy-guards.js';
@@ -43,9 +51,24 @@ if (!parsedConfig.ok) {
   process.exit(1);
 }
 
-const { port: PORT, apiKey: API_KEY, model: MODEL, maxFrameBytes: MAX_FRAME_BYTES } = parsedConfig.config;
+const {
+  port: PORT,
+  apiKey: API_KEY,
+  model: MODEL,
+  maxFrameBytes: MAX_FRAME_BYTES,
+  maxSessions: MAX_SESSIONS,
+  rateTokensPerSec: RATE_TOKENS_PER_SEC,
+  rateBucketMax: RATE_BUCKET_MAX,
+  allowedOrigins: ALLOWED_ORIGINS,
+} = parsedConfig.config;
 
 const anthropic = new Anthropic({ apiKey: API_KEY });
+
+// ART-H24 capacity ledger. Every admitted director session holds a paid Anthropic
+// stream open; before this, `new WebSocketServer` admitted unbounded concurrent
+// clients, so a fan-out of sockets was a fan-out of paid sinks. Tracks admitted
+// sockets only — a connection refused at the origin or capacity door never enters.
+const sessions = new Set();
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SYSTEM PROMPT — The AI Director
@@ -152,8 +175,34 @@ function safeWsSend(ws, payload) {
   }
 }
 
-wss.on('connection', (ws) => {
-  console.log('[claude-proxy] Client connected');
+wss.on('connection', (ws, req) => {
+  // ART-H24 admission trio, wired to the same doors server.js carries. Before
+  // this, every scene_tick that passed the H23 frame door reached the paid
+  // Anthropic sink with no origin check, no session cap and no rate limit —
+  // admission was the one dimension the frame door could not see.
+  const origin = req?.headers?.origin ?? null;
+
+  // Door 1 — origin (matches server.js 4003). Absent Origin only fails closed
+  // when ALLOWED_ORIGINS is configured; a same-origin/no-header client still
+  // reaches the door otherwise.
+  if (!isWsOriginAllowed(origin, ALLOWED_ORIGINS)) {
+    ws.close(4003, 'Origin not allowed');
+    return;
+  }
+
+  // Door 2 — capacity (matches server.js 4029). Checked before the ledger add so
+  // a refused socket never counts against the budget.
+  if (sessions.size >= MAX_SESSIONS) {
+    ws.close(4029, `Director at capacity (${MAX_SESSIONS} sessions)`);
+    return;
+  }
+  sessions.add(ws);
+
+  // Door 3 — per-session token bucket, minted from the shared proxy-guards
+  // TokenBucket (server.js RATE_TOKENS_PER_SEC / RATE_BUCKET_MAX budget).
+  const bucket = new TokenBucket(RATE_TOKENS_PER_SEC, RATE_BUCKET_MAX);
+
+  console.log(`[claude-proxy] Client connected (${sessions.size}/${MAX_SESSIONS})`);
 
   const session = createDirectorSession({
     send: (payload) => safeWsSend(ws, payload),
@@ -192,6 +241,19 @@ wss.on('connection', (ws) => {
       ws.close(frame.violation === 'oversize' ? 4413 : 4400, 'Malformed director frame');
       return;
     }
+
+    // ART-H24 rate door — before any tick reaches the paid sink. A refused frame
+    // answers on the error channel (scene-director.js reschedules its loop there,
+    // never on a silent drop) and does NOT enqueue: the fan-out stops here.
+    if (!bucket.consume()) {
+      safeWsSend(ws, {
+        type: 'error',
+        message: 'rate limited — director tick budget exhausted',
+        retry_after_ms: Math.ceil(1000 / RATE_TOKENS_PER_SEC),
+      });
+      return;
+    }
+
     try {
       if (frame.event.type === 'scene_tick') {
         await session.enqueueTick(frame.event);
@@ -203,11 +265,13 @@ wss.on('connection', (ws) => {
   });
 
   ws.on('close', () => {
+    sessions.delete(ws);
     session.close();
-    console.log('[claude-proxy] Client disconnected');
+    console.log(`[claude-proxy] Client disconnected (${sessions.size}/${MAX_SESSIONS})`);
   });
 
   ws.on('error', (err) => {
+    sessions.delete(ws);
     session.close();
     console.error('[claude-proxy] Socket error:', err.message);
   });

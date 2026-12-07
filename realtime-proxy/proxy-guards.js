@@ -115,13 +115,22 @@ export function parseClaudeProxyConfig(env = process.env) {
   const model = typeof env?.CLAUDE_DIRECTOR_MODEL === 'string' ? env.CLAUDE_DIRECTOR_MODEL.trim() : '';
   const port = parsePositiveIntEnv(env, 'CLAUDE_PROXY_PORT', 8767, { max: 65535 });
   const maxFrameBytes = parsePositiveIntEnv(env, 'MAX_FRAME_BYTES', 262144, { max: 8388608 });
+  // ART-H24 admission trio, on the same env budget as server.js: MAX_SESSIONS,
+  // RATE_TOKENS_PER_SEC, RATE_BUCKET_MAX, ALLOWED_ORIGINS. Each proxy caps its
+  // own fan-out to its own paid sink; an operator running both shares one knob
+  // deliberately. Before this, claude-proxy admitted unlimited director
+  // sessions and every scene_tick fanned straight into api.anthropic.com.
+  const maxSessions = parsePositiveIntEnv(env, 'MAX_SESSIONS', 5);
+  const rateTokensPerSec = parsePositiveIntEnv(env, 'RATE_TOKENS_PER_SEC', 10);
+  const rateBucketMax = parsePositiveIntEnv(env, 'RATE_BUCKET_MAX', 30);
 
   if (!apiKey) missing.push('ANTHROPIC_API_KEY');
   if (!model) {
     missing.push('CLAUDE_DIRECTOR_MODEL (exact Anthropic model id, e.g. from the Anthropic models API)');
   }
-  if (!port.ok) missing.push(port.error);
-  if (!maxFrameBytes.ok) missing.push(maxFrameBytes.error);
+  for (const check of [port, maxFrameBytes, maxSessions, rateTokensPerSec, rateBucketMax]) {
+    if (!check.ok) missing.push(check.error);
+  }
 
   if (missing.length > 0) {
     return { ok: false, missing, config: null };
@@ -134,6 +143,10 @@ export function parseClaudeProxyConfig(env = process.env) {
       apiKey,
       model,
       maxFrameBytes: maxFrameBytes.value,
+      maxSessions: maxSessions.value,
+      rateTokensPerSec: rateTokensPerSec.value,
+      rateBucketMax: rateBucketMax.value,
+      allowedOrigins: parseAllowedOrigins(env?.ALLOWED_ORIGINS),
     },
   };
 }
