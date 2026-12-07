@@ -36,7 +36,9 @@
  * HTTP reads: /health and, since ART-H26, /stats — the director-side twin of
  * server.js's /stats: per-session metered cents with the metered:false-until-
  * first-billed semantics, so an operator sees what a session costs BEFORE the
- * 4028 cut rather than only in stdout. Both sit behind the same
+ * 4028 cut rather than only in stdout. Since ART-H27 /health answers the same
+ * body server.js publishes — {status, sessions, maxSessions, uptime} — so one
+ * dashboard probe reads both proxies alike. Both sit behind the same
  * evaluateHttpCors origin gate server.js answers (disallowed Origin 403s;
  * origin-less probes stay reachable for health checks).
  */
@@ -231,8 +233,18 @@ const httpServer = createServer((req, res) => {
 
   const parsedUrl = parseRequestUrl(req.url ?? '/');
   if (parsedUrl?.pathname === '/health') {
+    // ART-H27 (H26 rec 1): the body is server.js's published shape as THAT file
+    // states it — {status, sessions, maxSessions, uptime}, same fields, same
+    // order — so one dashboard probe parses both proxies alike. The old
+    // narrower {status, service} is retired; nothing in-tree read `service`,
+    // and the port (8767) already identifies the director.
     res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({ status: 'ok', service: 'claude-proxy' }));
+    res.end(JSON.stringify({
+      status: 'ok',
+      sessions: sessions.size,
+      maxSessions: MAX_SESSIONS,
+      uptime: process.uptime(),
+    }));
     return;
   }
 
