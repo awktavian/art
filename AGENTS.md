@@ -187,7 +187,11 @@ is therefore readable in `/stats` before its next tick is cut. Since ART-H28 the
 disconnect **logs** are one format too: both cleanup paths print
 `[id] Session ended — <duration>s, <in>↑ <out>↓, <cents>¢ metered over <n> response(s)`
 (or `nothing billed (…)` until the first bill), so end-of-session spend survives in
-stdout after the `/stats` row drops at the transport close event. The `project` and `colony` query
+stdout after the `/stats` row drops at the transport close event; since ART-H29 the
+**shutdowns** are one contract too — `server.js`'s shutdown calls its cleanup per
+session and `claude-proxy` walks its ledger through the same one-shot guard at close
+code **1001** `Server shutting down`, so every row's spend lands in stdout before
+either proxy exits. The `project` and `colony` query
 params are required — a connection missing either is closed with 4400.
 
 **Shared libraries** (lib/):

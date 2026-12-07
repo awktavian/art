@@ -44,7 +44,11 @@
  * close path also prints server.js's end-of-session summary — [id] Session
  * ended — <duration>s, <in>↑ <out>↓, <cents>¢ metered over <n> response(s)
  * (or 'nothing billed (…)') — so the spend survives in stdout after the
- * /stats row drops, and one grep format covers both proxies.
+ * /stats row drops, and one grep format covers both proxies. Since ART-H29
+ * shutdown() walks the ledger through the same one-shot guard before exit —
+ * each outstanding row prints its summary and closes 1001 'Server shutting
+ * down', exactly as server.js's shutdown calls cleanup per session — so no
+ * session's spend dies silently with the process either way.
  */
 
 import { createServer } from 'http';
@@ -98,7 +102,7 @@ const anthropic = new Anthropic({ apiKey: API_KEY });
 // ART-H26: Set → Map so /stats can read each session's live meter and identity,
 // mirroring server.js's ledger (id -> record) rather than inventing a parallel
 // census. The capacity door still reads sessions.size.
-const sessions = new Map(); // sessionId -> { ws, meter, created, ip, origin, messagesIn, messagesOut }
+const sessions = new Map(); // sessionId -> { ws, meter, created, ip, origin, messagesIn, messagesOut, endOnce }
 let sessionCounter = 0;
 
 /**
@@ -432,6 +436,23 @@ wss.on('connection', (ws, req) => {
     console.log(`[${sessionId}] Session ended — ${duration}s, ${record.messagesIn}↑ ${record.messagesOut}↓, ${cost}`);
   };
 
+  // ART-H29 (H28 rec 1): the same one-shot guard, walked at process shutdown.
+  // server.js's shutdown() calls cleanup(id, 1001, 'Server shutting down') per
+  // session so every row's spend lands in stdout before exit; this routes an
+  // outstanding row's end through the SAME ledger-drop guard (an
+  // error→close→shutdown triple still prints exactly once — a row the ledger
+  // already dropped prints nothing here) and closes the socket at the code and
+  // reason server.js's walk passes. No new line shape: shutdown adds the walk,
+  // never a second summary template.
+  const endOnce = (code, reason) => {
+    const wasLedgered = sessions.delete(sessionId);
+    if (wasLedgered) logSessionEnd();
+    try {
+      if (ws.readyState === WebSocket.OPEN) ws.close(code, reason);
+    } catch { /* ignore */ }
+  };
+  record.endOnce = endOnce;
+
   ws.on('close', () => {
     const wasLedgered = sessions.delete(sessionId);
     session.close();
@@ -453,6 +474,12 @@ wss.on('connection', (ws, req) => {
 
 function shutdown() {
   console.log('\nShutting down...');
+  // ART-H29: mirror of server.js's per-session walk above — every outstanding
+  // ledger row gets its pinned summary line through the one-shot guard before
+  // the process exits, so the census log is complete on the signal path too.
+  for (const [, record] of sessions) {
+    record.endOnce(1001, 'Server shutting down');
+  }
   wss.close();
   httpServer.close(() => process.exit(0));
   setTimeout(() => process.exit(1), 3000);
