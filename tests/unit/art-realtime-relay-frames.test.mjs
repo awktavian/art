@@ -893,6 +893,15 @@ test("claude-proxy: an over-cap session shows its metered row in /stats BEFORE t
   assert.equal(client.closed?.code, 4028, "the /stats read must not weaken the 4028 door");
 });
 
+// ART-H27 (H26 rec 1, taken verbatim): with the /stats census landed, an
+// operator dashboard-probing /health across both proxies is the completion of
+// that same read — so the gate leg below stops answering "same status" alone
+// and pins the response BODIES too. HEALTH_KEYS is server.js's published
+// /health shape as that file states it (realtime-proxy/server.js, the
+// pathname === '/health' branch): nothing invented, nothing carried over from
+// claude-proxy's old narrower {status, service} body.
+const HEALTH_KEYS = ["status", "sessions", "maxSessions", "uptime"];
+
 test("claude-proxy /health and /stats answer the origin gate server.js answers (behavioral equivalence, red before)", () => {
   const gateEnv = { ALLOWED_ORIGINS: "https://allowed.test" };
   const sv = loadProxy("realtime-proxy/server.js", { env: { ...BASE_ENV, ...gateEnv } });
@@ -906,11 +915,20 @@ test("claude-proxy /health and /stats answer the origin gate server.js answers (
 
     const health = h.request({ url: "/health", headers: { origin: "https://evil.test" } });
     assert.equal(health.status, 403, `${name}: /health is not behind the same gate as /stats`);
+    assert.deepEqual(health.json, { error: "Origin not allowed" },
+      `${name}: /health refusal body drifted from /stats's — the gate speaks one body`);
 
     const ok = h.request({ url: "/health", headers: { origin: "https://allowed.test" } });
     assert.equal(ok.status, 200, `${name}: allowed Origin refused`);
     assert.equal(ok.headers["Access-Control-Allow-Origin"], "https://allowed.test",
       `${name}: allowed-Origin response must echo the Origin, not '*'/absent like server.js does not`);
+    // ART-H27: the body behind the 200 is pinned too — same published shape on
+    // both sides, or a unified dashboard probe forks per proxy and the census lies.
+    assert.deepEqual(Object.keys(ok.json).sort(), HEALTH_KEYS.slice().sort(),
+      `${name}: /health body shape drifted from server.js's published {status, sessions, maxSessions, uptime}`);
+    assert.equal(ok.json.status, "ok", `${name}: /health status field drifted`);
+    assert.equal(typeof ok.json.sessions, "number", `${name}: /health must publish the live session count`);
+    assert.equal(typeof ok.json.uptime, "number", `${name}: /health must publish uptime`);
 
     // Origin-less probes (Fly health checks, curl) stay reachable on both.
     const probe = h.request({ url: "/stats" });
@@ -923,6 +941,13 @@ test("claude-proxy /health and /stats answer the origin gate server.js answers (
   // The mirror claim, stated as equality of the gate's answers, not prose:
   assert.equal(results.claude.stats.status, results.server.stats.status);
   assert.equal(results.claude.probe.status, results.server.probe.status);
+  // ART-H27: and equality of the bodies behind them — allowed-Origin /health
+  // answers the identical published shape on both proxies.
+  assert.deepEqual(Object.keys(results.claude.ok.json).sort(),
+    Object.keys(results.server.ok.json).sort(),
+    "/health response bodies differ in shape across the two proxies");
+  assert.equal(results.claude.ok.json.maxSessions, results.server.ok.json.maxSessions,
+    "maxSessions must read the same shared MAX_SESSIONS knob on both proxies");
 });
 
 test("claude-proxy.js serves /stats from the session meters behind the shared CORS gate (standing fence, ART-H26)", () => {
@@ -947,4 +972,94 @@ test("claude-proxy.js serves /stats from the session meters behind the shared CO
   // One shared meter module still: the read must not introduce an estimator.
   assert.ok(!/estimateCost|priceFromStats|sessionCost\s*=/.test(src),
     "claude-proxy reintroduced an estimated-cost mechanism on the stats path");
+});
+
+// ------------------------------------------- /health body unification (ART-H27)
+//
+// H26 rec 1 named this lane: the family mirrored /stats and the gate and left
+// /health's narrower {status, service} director shape open on purpose. With the
+// census read landed, the unified /health body completes it — claude-proxy now
+// answers server.js's published {status, sessions, maxSessions, uptime}. These
+// legs were RED at b0a43b63 (claude-proxy answered /health {status, service}):
+// the shapes below are read off realtime-proxy/server.js's own /health branch,
+// nothing invented. The byProject/byColony identity server.js's /stats carries
+// for voice sessions has no director counterpart (H26) and stays exactly there.
+
+test("claude-proxy: /health answers server.js's full body shape across both proxies (red-first before the ART-H27 widening)", () => {
+  const sv = loadProxy("realtime-proxy/server.js");
+  const cl = loadProxy("realtime-proxy/claude-proxy.js", { env: CLAUDE_ENV });
+  // One admitted session on each so `sessions` reads a live count, not a name.
+  sv.connect();
+  cl.connect();
+  const bodies = {};
+  for (const [name, h] of [["server", sv], ["claude", cl]]) {
+    const health = h.request({ url: "/health" });
+    assert.equal(health.status, 200, `${name}: no /health`);
+    const json = health.json;
+    assert.deepEqual(Object.keys(json).sort(), HEALTH_KEYS.slice().sort(),
+      `${name}: /health body is not server.js's published {status, sessions, maxSessions, uptime}`);
+    assert.equal(json.status, "ok");
+    assert.equal(json.sessions, 1, `${name}: sessions must read the live ledger count`);
+    assert.equal(json.maxSessions, 5, `${name}: maxSessions must read the shared MAX_SESSIONS knob`);
+    assert.equal(typeof json.uptime, "number", `${name}: uptime missing`);
+    assert.ok(Number.isFinite(json.uptime) && json.uptime >= 0, `${name}: uptime not a non-negative number`);
+    bodies[name] = json;
+  }
+  // Field-for-field under the harness's fakes (vm process.uptime() -> 1 on
+  // both): a unified operator probe parses and compares bodies with no
+  // per-proxy special case.
+  assert.deepEqual(bodies.claude, bodies.server,
+    "crossed /health bodies must agree field-for-field under the same fake clock and shared knobs");
+
+  // The census pin unification implies on /stats: the shared block is the
+  // contract on both proxies; the voice-only byProject/byColony stay server.js
+  // only, where H26 deliberately left them.
+  const STATS_SHARED = ["active", "maxSessions", "model", "pricesUsdPerMTok", "total", "totalCostCents"];
+  const ROW_SHARED = ["billedResponses", "costCents", "created", "durationSec", "id",
+    "ip", "messagesIn", "messagesOut", "metered", "origin", "tokens"];
+  const ss = sv.request({ url: "/stats" });
+  const sc = cl.request({ url: "/stats" });
+  assert.equal(ss.status, 200);
+  assert.equal(sc.status, 200);
+  assert.deepEqual(Object.keys(ss.json).sort(), STATS_SHARED.concat(["byColony", "byProject"]).sort(),
+    "server.js /stats census drifted from the shape H26 mirrored — re-read server.js, do not fork the fence");
+  assert.deepEqual(Object.keys(sc.json).sort(), STATS_SHARED.slice().sort(),
+    "claude-proxy /stats grew a census server.js does not publish (fork) or lost the shared block");
+  assert.deepEqual(Object.keys(ss.json.active[0]).sort(), ROW_SHARED.concat(["colony", "project"]).sort(),
+    "server.js /stats row drifted from the metered contract");
+  assert.deepEqual(Object.keys(sc.json.active[0]).sort(), ROW_SHARED.slice().sort(),
+    "claude-proxy /stats row grew or lost a field of the shared metered contract");
+  assert.equal(ss.json.active[0].metered, false, "unbilled voice session must read metered:false, not free");
+  assert.equal(sc.json.active[0].metered, false, "unbilled director session must read metered:false, not free");
+  assert.equal(ss.json.maxSessions, sc.json.maxSessions,
+    "the shared MAX_SESSIONS knob must read alike in /stats too");
+});
+
+test("claude-proxy.js builds the /health body from server.js's four fields, in order (standing fence, ART-H27)", () => {
+  // Source-level: the BEHAVIORAL leg above proves the answers; this fence keeps
+  // them answer-equal when someone edits either file — the body is compared as
+  // server.js states it, key by key, in construction order.
+  const healthBodyKeys = (src) => {
+    const route = src.search(/pathname === '\/health'/);
+    assert.notEqual(route, -1, "no /health route found");
+    const open = src.indexOf("JSON.stringify({", route);
+    assert.notEqual(open, -1, "/health does not JSON.stringify a literal body");
+    let depth = 0;
+    let end = -1;
+    for (let i = open + "JSON.stringify(".length; i < src.length; i++) {
+      if (src[i] === "{") depth += 1;
+      else if (src[i] === "}") {
+        depth -= 1;
+        if (depth === 0) { end = i; break; }
+      }
+    }
+    assert.notEqual(end, -1, "unbalanced /health body literal");
+    return [...src.slice(open, end).matchAll(/(\w+):/g)].map((m) => m[1]);
+  };
+  const svKeys = healthBodyKeys(readFileSync(join(PROXY_DIR, "server.js"), "utf8"));
+  const clKeys = healthBodyKeys(readFileSync(join(PROXY_DIR, "claude-proxy.js"), "utf8"));
+  assert.ok(svKeys.length === 4 && svKeys.includes("uptime"),
+    "server.js /health shape moved — mirror its NEW shape in the same commit, do not fork the fence");
+  assert.deepEqual(clKeys, svKeys,
+    "claude-proxy's /health body must carry server.js's fields in server.js's order — the unified dashboard probe keys off this");
 });

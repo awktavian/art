@@ -174,9 +174,11 @@ every director turn's `usage` block (Anthropic's own `input_tokens`/`output_toke
 metered through the shared `CostMeter` at `CLAUDE_PRICE_TEXT_{IN,OUT}_PER_MTOK`, and a
 session at `SESSION_COST_CAP` cents is cut close **4028** at its next tick, answered on the
 error channel first. Since ART-H26 the director also answers the operator read
-server.js has: `claude-proxy` `/health` and `/stats` sit behind the same
-`evaluateHttpCors` origin gate (disallowed Origin 403s, origin-less probes still
-reachable), and `/stats` rows carry the live per-session meter. Cost is metered from the provider's
+server.js has, and since ART-H27 the two read surfaces are one contract:
+`claude-proxy` `/health` answers server.js's published body
+(`{status, sessions, maxSessions, uptime}`) and `/health`+`/stats` sit behind the
+same `evaluateHttpCors` origin gate (disallowed Origin 403s, origin-less probes
+still reachable), with `/stats` rows carrying the live per-session meter. Cost is metered from the provider's
 `usage` block — OpenAI's `response.done`, Anthropic's final message — never estimated per
 message; both proxies' `/stats` rows
 carry `metered: false` until the first response is billed, so a zero there means
@@ -243,7 +245,9 @@ as real as the prices behind it.
 Health: `http://localhost:8766/health`
 Stats: `http://localhost:8766/stats`
 Claude director (when run): health `http://localhost:8767/health`, stats
-`http://localhost:8767/stats` — same shape and origin gate (ART-H26).
+`http://localhost:8767/stats` — same body shape and origin gate (ART-H26 gate,
+ART-H27 `/health` unification; `tests/unit/art-realtime-relay-frames.test.mjs`
+pins both).
 
 ## Other Shared Libraries (lib/)
 
