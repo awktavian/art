@@ -200,7 +200,21 @@ prints capacity (`[claude-proxy] Client connected (n/5)` /
 `Client disconnected (n/5)` — read after the ledger add/drop, no project/colony
 identity exists in its protocol). Both share the `Client connected` /
 `Client disconnected` grep nouns, one print site each, pinned key-for-key by the
-ART-H30 fence plus behavioral legs. The `project` and `colony` query
+ART-H30 fence plus behavioral legs. Since ART-H31 the **error/reject band** is
+decided the same way: the transport-error and frame-reject nouns stay honest
+per-file shapes (relay `[s-N] Client error:`, director `[claude-proxy] Socket
+error:`; relay `[s-N] Client frame rejected (v)` + `[s-N] Upstream frame
+rejected (v)`, director `[claude-proxy] Frame rejected (v)`; the relay's
+`Upstream …` lifecycle sites and the director's `API error:` / `Failed to parse
+response:` / `Error:` channels each stay in their own file — no upstream socket,
+no content parser, by construction), pinned key-for-key by the ART-H31 fence;
+and every refusal the pair used to make silently now prints ONE shared census
+line at the door — `[reject] <who> <reason> (<code>, <knob>)` — so
+`grep '[reject]'` counts 4003 origin refuses, 4029 capacity refuses and 4028
+cost-cap cuts on both proxies, naming the knob (`ALLOWED_ORIGINS` /
+`MAX_SESSIONS` / `SESSION_COST_CAP`) an operator would turn; the relay's
+pre-existing 4400 query-param refusal line stays untouched (its door is the
+protocol, not an env knob). The `project` and `colony` query
 params are required — a connection missing either is closed with 4400.
 
 **Shared libraries** (lib/):
