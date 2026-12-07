@@ -1,6 +1,6 @@
 /**
- * Pure configuration, CORS/upgrade, rate-limit, and session-history guards for
- * realtime-proxy/server.js and realtime-proxy/claude-proxy.js.
+ * Pure configuration, CORS/upgrade, rate-limit, frame-door, and session-history
+ * guards for realtime-proxy/server.js and realtime-proxy/claude-proxy.js.
  *
  * Kept free of external npm imports so the root `npm run test:unit` suite
  * exercises these invariants offline without installing Docker-only proxy deps,
@@ -73,8 +73,15 @@ export function parseProxyConfig(env = process.env) {
   const sessionCostCap = parsePositiveIntEnv(env, 'SESSION_COST_CAP', 200);
   const rateTokensPerSec = parsePositiveIntEnv(env, 'RATE_TOKENS_PER_SEC', 10);
   const rateBucketMax = parsePositiveIntEnv(env, 'RATE_BUCKET_MAX', 30);
+  // ART-H23 per-frame ceilings. The token bucket counts frames, not bytes, and
+  // the ws library buffers a whole frame before any handler sees it, so without
+  // these the default 100 MiB/frame applies — several times the RAM of the
+  // 256 MB fly machine this runs on. Client default = the size lib/realtime-voice.js
+  // itself pins for one legitimate audio delta (AUDIO_DELTA_MAX = 262144).
+  const maxClientFrameBytes = parsePositiveIntEnv(env, 'MAX_CLIENT_FRAME_BYTES', 262144, { max: 8388608 });
+  const maxUpstreamFrameBytes = parsePositiveIntEnv(env, 'MAX_UPSTREAM_FRAME_BYTES', 1048576, { max: 16777216 });
 
-  for (const check of [port, maxSessions, sessionCostCap, rateTokensPerSec, rateBucketMax]) {
+  for (const check of [port, maxSessions, sessionCostCap, rateTokensPerSec, rateBucketMax, maxClientFrameBytes, maxUpstreamFrameBytes]) {
     if (!check.ok) missing.push(check.error);
   }
 
@@ -92,6 +99,8 @@ export function parseProxyConfig(env = process.env) {
       sessionCostCap: sessionCostCap.value,
       rateTokensPerSec: rateTokensPerSec.value,
       rateBucketMax: rateBucketMax.value,
+      maxClientFrameBytes: maxClientFrameBytes.value,
+      maxUpstreamFrameBytes: maxUpstreamFrameBytes.value,
       allowedOrigins: parseAllowedOrigins(env?.ALLOWED_ORIGINS),
       realtimeModel: model,
       openAiRealtimeUrl: `wss://api.openai.com/v1/realtime?model=${encodeURIComponent(model)}`,
@@ -105,12 +114,14 @@ export function parseClaudeProxyConfig(env = process.env) {
   const apiKey = typeof env?.ANTHROPIC_API_KEY === 'string' ? env.ANTHROPIC_API_KEY.trim() : '';
   const model = typeof env?.CLAUDE_DIRECTOR_MODEL === 'string' ? env.CLAUDE_DIRECTOR_MODEL.trim() : '';
   const port = parsePositiveIntEnv(env, 'CLAUDE_PROXY_PORT', 8767, { max: 65535 });
+  const maxFrameBytes = parsePositiveIntEnv(env, 'MAX_FRAME_BYTES', 262144, { max: 8388608 });
 
   if (!apiKey) missing.push('ANTHROPIC_API_KEY');
   if (!model) {
     missing.push('CLAUDE_DIRECTOR_MODEL (exact Anthropic model id, e.g. from the Anthropic models API)');
   }
   if (!port.ok) missing.push(port.error);
+  if (!maxFrameBytes.ok) missing.push(maxFrameBytes.error);
 
   if (missing.length > 0) {
     return { ok: false, missing, config: null };
@@ -122,6 +133,7 @@ export function parseClaudeProxyConfig(env = process.env) {
       port: port.value,
       apiKey,
       model,
+      maxFrameBytes: maxFrameBytes.value,
     },
   };
 }
@@ -171,6 +183,70 @@ export function parseRequestUrl(rawUrl) {
   } catch {
     return null;
   }
+}
+
+/**
+ * The per-frame door (ART-H23), applied to every WebSocket message handler in
+ * the realtime-proxy family BEFORE the frame reaches any sink — upstream on
+ * the operator's API key, the browser client, director history, or the cost
+ * meter. Census: before this existed, server.js relayed `data.toString()` of
+ * anything a client sent (binary, non-JSON, non-object, up to the ws default
+ * 100 MiB transport buffer) and forwarded whatever OpenAI sent back the same
+ * unbounded way.
+ *
+ * Policy, per hostile-frame class:
+ *   binary          → reject (the Realtime protocol is JSON text events)
+ *   > maxBytes      → reject 'oversize' (bounded read before any parse/alloc)
+ *   invalid UTF-8   → reject 'not-utf8'
+ *   not JSON object → reject 'not-json' / 'not-object'
+ *   missing/insane `type` → reject 'no-type' (every protocol event carries a
+ *     short string type; the caller still routes on the value, this is not an
+ *     allowlist — a new legitimate event type passes)
+ *   flood           → the caller's TokenBucket counts frames; maxBytes closes
+ *     the byte dimension the count cap could not see
+ *
+ * Fails closed on an insane ceiling: an unset or garbage maxBytes rejects
+ * rather than adopting. `requireEventObject: false` keeps the transport doors
+ * (binary/size/UTF-8) for pass-through legs that must not re-serialize frames.
+ */
+export function evaluateRelayFrame(data, { isBinary = false, maxBytes, requireEventObject = true } = {}) {
+  if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) {
+    return { adopt: false, violation: 'invalid-limit' };
+  }
+  if (isBinary) {
+    return { adopt: false, violation: 'binary' };
+  }
+  let view;
+  if (typeof data === 'string') view = Buffer.from(data, 'utf8');
+  else if (data instanceof ArrayBuffer) view = new Uint8Array(data);
+  else if (ArrayBuffer.isView(data)) view = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  else return { adopt: false, violation: 'unframed' };
+
+  if (view.byteLength > maxBytes) {
+    return { adopt: false, violation: 'oversize' };
+  }
+  let text;
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(view);
+  } catch {
+    return { adopt: false, violation: 'not-utf8' };
+  }
+  if (!requireEventObject) {
+    return { adopt: true, text, event: undefined, byteLength: view.byteLength };
+  }
+  let event;
+  try {
+    event = JSON.parse(text);
+  } catch {
+    return { adopt: false, violation: 'not-json' };
+  }
+  if (!isPlainObject(event)) {
+    return { adopt: false, violation: 'not-object' };
+  }
+  if (typeof event.type !== 'string' || event.type.length === 0 || event.type.length > 128) {
+    return { adopt: false, violation: 'no-type' };
+  }
+  return { adopt: true, text, event, byteLength: view.byteLength };
 }
 
 export class TokenBucket {

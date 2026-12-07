@@ -14,6 +14,8 @@
  *   ANTHROPIC_API_KEY    — required
  *   CLAUDE_DIRECTOR_MODEL — required; the exact Anthropic model id to direct with
  *   CLAUDE_PROXY_PORT    — default 8767
+ *   MAX_FRAME_BYTES      — per-frame door + transport maxPayload for inbound
+ *                          scene_tick frames (default 262144; hard max 8388608)
  */
 
 import { createServer } from 'http';
@@ -21,6 +23,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import Anthropic from '@anthropic-ai/sdk';
 import {
   createDirectorSession,
+  evaluateRelayFrame,
   parseClaudeProxyConfig,
   parseRequestUrl,
 } from './proxy-guards.js';
@@ -40,7 +43,7 @@ if (!parsedConfig.ok) {
   process.exit(1);
 }
 
-const { port: PORT, apiKey: API_KEY, model: MODEL } = parsedConfig.config;
+const { port: PORT, apiKey: API_KEY, model: MODEL, maxFrameBytes: MAX_FRAME_BYTES } = parsedConfig.config;
 
 const anthropic = new Anthropic({ apiKey: API_KEY });
 
@@ -139,7 +142,9 @@ const httpServer = createServer((req, res) => {
 // WEBSOCKET SERVER
 // ═══════════════════════════════════════════════════════════════════════════
 
-const wss = new WebSocketServer({ server: httpServer });
+// maxPayload: inbound scene_ticks are adopted into director history and re-sent
+// to the Anthropic API on every later tick (ART-H23) — bound them at the socket.
+const wss = new WebSocketServer({ server: httpServer, maxPayload: MAX_FRAME_BYTES });
 
 function safeWsSend(ws, payload) {
   if (ws.readyState === WebSocket.OPEN) {
@@ -177,12 +182,19 @@ wss.on('connection', (ws) => {
     },
   });
 
-  ws.on('message', async (data) => {
+  ws.on('message', async (data, isBinary) => {
+    // Per-frame door (ART-H23): a tick is adopted into history and drives every
+    // subsequent paid API call, so nothing oversized, binary, or non-object
+    // gets past this line.
+    const frame = evaluateRelayFrame(data, { isBinary, maxBytes: MAX_FRAME_BYTES });
+    if (!frame.adopt) {
+      console.warn(`[claude-proxy] Frame rejected (${frame.violation})`);
+      ws.close(frame.violation === 'oversize' ? 4413 : 4400, 'Malformed director frame');
+      return;
+    }
     try {
-      const msg = JSON.parse(data.toString());
-
-      if (msg && msg.type === 'scene_tick') {
-        await session.enqueueTick(msg);
+      if (frame.event.type === 'scene_tick') {
+        await session.enqueueTick(frame.event);
       }
     } catch (err) {
       console.error('[claude-proxy] Error:', err.message);
