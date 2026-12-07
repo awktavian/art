@@ -1330,3 +1330,185 @@ test("claude-proxy: the shutdown walk respects the one-shot guard — error→cl
     "an empty ledger printed summaries — the walk must iterate sessions, not mint lines");
   assert.ok(empty.logs.log.some((l) => l.includes("Shutting down")), "the banner still prints with no rows");
 });
+
+// --------------------------------- surrounding connect/disconnect lines (ART-H30)
+//
+// ART-H29 rec 1, taken verbatim: the SURROUNDING lines still differ per proxy —
+// server.js prints '[s-N] Client connected from <ip> (<origin>) — project:P
+// colony:C' and '[s-N] Client disconnected' (identity-bearing, no capacity
+// read) while claude-proxy prints '[claude-proxy] Client connected (n/5)' /
+// 'Client disconnected (n/5)' (capacity-bearing, no identity). This lane DECIDES
+// the asymmetry deliberately: PIN, not unify. Reading the call sites (the rec's
+// own step 1) shows each payload is the honest one for its proxy and neither
+// side is accidental drift:
+//   1. server.js logs its accept line at line 243 and adds the ledger row at
+//      line 270 — sessions.size at print time EXCLUDES the session being
+//      admitted, so a unified capacity-bearing line would print an off-by-one
+//      fan-out on every relay accept. claude-proxy sets sessions at 329 and
+//      prints at 338 — its (n/5) is the post-admission count. Unification would
+//      force one proxy's line to lie about inclusion, or reorder a ledger add
+//      across an upstream connect. Neither shape is an accident; each logs what
+//      its file can honestly know at its print point.
+//   2. The relay's identity payload is its accept-gate audit: ip, origin,
+//      project and colony are exactly the fields its own reject paths weigh
+//      ([reject] … omitted required query param(s), 4003, 4029), and project/
+//      colony exist in the relay's protocol only — the director's client
+//      (scene-director.js) sends no such params, so unifying onto identity
+//      would print fields the director cannot compute.
+//   3. The director's capacity read is its operational telemetry — the live
+//      fan-out against MAX_SESSIONS, the value that precedes a 4029 refusal —
+//      and ART-H28 landed it ON PURPOSE: "the ledger-size line stays too —
+//      ART-H28 mirrors the summary, it does not replace the capacity read."
+//      The H24–H29 family has been pinning honest shapes, not homogenizing
+//      them; the summary template and shutdown walk are shared because they
+//      SHOULD be, and these lines stay per-file because they should be that.
+// The grep floor IS unified and pinned: both files answer 'Client connected'
+// and 'Client disconnected' with exactly one console.log site each — one noun
+// per event across both proxies, per-file honest payloads, no new shapes.
+
+/**
+ * Every console.log statement in `src` whose text contains `needle`, returned
+ * as {raw, norm}: norm collapses ${expr} to ${}, joins backtick-concatenated
+ * template pieces and folds whitespace, so the comparison is shape-for-shape
+ * (the ART-H29 normalized-template technique).
+ */
+function surroundLogStatements(src, needle) {
+  const seen = new Set();
+  const out = [];
+  let from = 0;
+  for (;;) {
+    const at = src.indexOf(needle, from);
+    if (at === -1) break;
+    from = at + needle.length;
+    const start = src.lastIndexOf("console.log(", at);
+    if (start === -1) continue;
+    let depth = 0;
+    let end = -1;
+    for (let i = src.indexOf("(", start); i < src.length; i += 1) {
+      if (src[i] === "(") depth += 1;
+      else if (src[i] === ")") {
+        depth -= 1;
+        if (depth === 0) { end = i; break; }
+      }
+    }
+    if (end === -1 || at > end) continue; // needle lives outside this statement
+    const raw = src.slice(start, end + 1);
+    if (seen.has(raw)) continue; // one statement, several needle hits
+    seen.add(raw);
+    const norm = raw
+      .replace(/\$\{[^}]*\}/g, "${}")
+      .replace(/`\s*\+\s*`/g, "")
+      .replace(/\s+/g, " ");
+    out.push({ raw, norm });
+  }
+  return out;
+}
+
+test("connect/disconnect surrounding lines are pinned honest per-proxy shapes (standing fence, ART-H30)", () => {
+  const svSrc = readFileSync(join(PROXY_DIR, "server.js"), "utf8");
+  const clSrc = readFileSync(join(PROXY_DIR, "claude-proxy.js"), "utf8");
+
+  // No-new-shape clause: exactly ONE console.log site per event noun per file.
+  for (const [name, src] of [["server.js", svSrc], ["claude-proxy.js", clSrc]]) {
+    assert.equal(surroundLogStatements(src, "Client connected").length, 1,
+      `${name} does not print 'Client connected' from exactly one console.log site — the noun must stay one greppable shape per proxy (ART-H30)`);
+    assert.equal(surroundLogStatements(src, "Client disconnected").length, 1,
+      `${name} does not print 'Client disconnected' from exactly one console.log site (ART-H30)`);
+  }
+
+  const svConn = surroundLogStatements(svSrc, "Client connected")[0];
+  const svDisc = surroundLogStatements(svSrc, "Client disconnected")[0];
+  const clConn = surroundLogStatements(clSrc, "Client connected")[0];
+  const clDisc = surroundLogStatements(clSrc, "Client disconnected")[0];
+
+  // Key-for-key shape pins. A change on EITHER side reddens here with "re-read
+  // it": the H30 decision pins the DIFFERENCE as the honest shape, so unifying
+  // is a deliberate update of all four pins in one commit, never drift.
+  assert.equal(svConn.norm,
+    'console.log( `[${}] Client connected from ${} (${}) — project:${} colony:${}` )',
+    "server.js's accept line moved off the pinned identity shape — ART-H30 pinned it as the honest voice-relay form; re-read server.js, do not fork the fence");
+  assert.equal(svDisc.norm, 'console.log(`[${}] Client disconnected`)',
+    "server.js's disconnect line moved off the pinned bare form — re-read THAT file, do not bend the pin");
+  assert.equal(clConn.norm, 'console.log(`[claude-proxy] Client connected (${}/${})`)',
+    "claude-proxy's accept line moved off the pinned capacity shape — ART-H30 pinned it as the honest director form; re-read claude-proxy.js, do not fork the fence");
+  assert.equal(clDisc.norm, 'console.log(`[claude-proxy] Client disconnected (${}/${})`)',
+    "claude-proxy's disconnect line moved off the pinned capacity form — re-read THAT file, do not bend the pin");
+
+  // Payload discipline, read from the RAW statements (the normalized pins above
+  // already fixed the literals; these say WHICH fields belong to which proxy,
+  // so a field crossing the fence reddens by name):
+  for (const field of ["${ip", "${origin", "${projectId", "${colonyId",
+    "'(no client address)'", "'(no Origin header)'"]) {
+    assert.ok(svConn.raw.includes(field),
+      `server.js's accept line no longer carries '${field}' — the identity payload is the relay's honest shape (ART-H30)`);
+  }
+  assert.ok(!/\bsessions\.size\b|MAX_SESSIONS/.test(svConn.raw + svDisc.raw),
+    "a server.js surrounding line grew the director's capacity read — the two payloads stay per-file honest (ART-H30 PIN decision)");
+
+  for (const st of [clConn, clDisc]) {
+    assert.ok(st.raw.includes("${sessions.size}") && st.raw.includes("${MAX_SESSIONS}"),
+      "a claude-proxy surrounding line lost its live/post-drop fan-out read — the capacity payload is the director's honest shape (ART-H30)");
+    assert.ok(!st.raw.includes("${sessionId}") && !st.raw.includes("project:") && !st.raw.includes("colony:"),
+      "a claude-proxy surrounding line grew the relay's identity payload — the director's client sends no project/colony; do not unify by accident");
+  }
+});
+
+test("both proxies print their pinned surrounding lines end to end — identity on the relay, capacity on the director (ART-H30)", () => {
+  // Reference run: server.js under the same harness. Accept prints the full
+  // identity line (session id, address, Origin, project, colony) and NO
+  // capacity read; close prints the bare session-id line.
+  const sv = loadProxy("realtime-proxy/server.js");
+  const { client: svA } = sv.connect();
+  const svConn = sv.logs.log.filter((l) => l.includes("Client connected"));
+  assert.equal(svConn.length, 1, "exactly one 'Client connected' line per relay accept");
+  const svId = svConn[0].match(/^\[(s-\d+)\] Client connected from (\S+) \((\S+)\) — project:(\S+) colony:(\S+)$/);
+  assert.ok(svId, `the relay's accept line is not the pinned identity shape: ${JSON.stringify(svConn[0])}`);
+  assert.equal(svId[2], "203.0.113.7", "the line names the client address");
+  assert.equal(svId[3], "https://awktavian.github.io", "the line names the Origin in parens");
+  assert.equal(svId[4], "robo-skip");
+  assert.equal(svId[5], "forge");
+  assert.doesNotMatch(svConn[0], /\(\d+\/\d+\)\s*$/,
+    "the relay's accept line grew the director's capacity tail — ART-H30 pinned the payloads per-file");
+
+  // x-forwarded-for first entry wins (the same read as the /stats rows).
+  sv.connect({ headers: { "x-forwarded-for": "198.51.100.4, 203.0.113.9" } });
+  const svConn2 = sv.logs.log.filter((l) => l.includes("Client connected"))[1];
+  assert.ok(svConn2.includes("Client connected from 198.51.100.4 "),
+    "xff-first precedence (trimmed of its proxy chain) is part of the pinned accept line");
+
+  svA.fire("close");
+  const svDisc = sv.logs.log.filter((l) => l.includes("Client disconnected"));
+  assert.equal(svDisc.length, 1, "one bare disconnect line per relay close");
+  assert.equal(svDisc[0], `[${svId[1]}] Client disconnected`,
+    "server.js's disconnect line is its session id and nothing else — no capacity read (ART-H30 pin); re-read server.js, do not bend the fence");
+
+  // Director run: the capacity read counts the ledger, post-admission on
+  // connect and post-drop on disconnect, with NO identity payload.
+  const cl = loadProxy("realtime-proxy/claude-proxy.js", { env: CLAUDE_ENV });
+  const a = cl.connect().client;
+  const clConn1 = cl.logs.log.filter((l) => l.includes("Client connected"));
+  assert.equal(clConn1.length, 1);
+  assert.equal(clConn1[0], "[claude-proxy] Client connected (1/5)",
+    "the director's accept line is the post-admission fan-out against MAX_SESSIONS — (1/5) INCLUDES the session just added (sessions.set precedes the print); ART-H30 pinned this shape");
+  const b = cl.connect().client;
+  const clConn2 = cl.logs.log.filter((l) => l.includes("Client connected"))[1];
+  assert.equal(clConn2, "[claude-proxy] Client connected (2/5)", "the capacity read tracks the ledger");
+  b.fire("close");
+  const clDisc = cl.logs.log.filter((l) => l.includes("Client disconnected"));
+  assert.equal(clDisc.length, 1, "one capacity disconnect line per director close");
+  assert.equal(clDisc[0], "[claude-proxy] Client disconnected (1/5)",
+    "the disconnect read is POST-drop: one row remains — the ART-H28 'capacity read stays' ruling, pinned");
+  assert.doesNotMatch(clConn1[0] + clConn2 + clDisc[0], /\[d-\d+\]|project:|colony:|connected from/,
+    "a director surrounding line grew the relay's identity payload — the PIN decision keeps these fields per-file");
+  assert.ok(cl.logs.log.some((l) => /^\[d-\d+\] Session ended —/.test(l)),
+    "the summary line (session-keyed, H28) still prints beside the capacity line — the surrounding pin does not touch the summary contract");
+  a.fire("close"); // quiet the first director session (no assertion on it)
+
+  // The unified floor: ONE greppable noun pair answers both proxies.
+  for (const [name, logs] of [["server.js", sv.logs], ["claude-proxy", cl.logs]]) {
+    assert.ok(logs.log.some((l) => l.includes("Client connected")),
+      `${name} no longer answers the 'Client connected' grep — the shared noun is the one part of this surface that IS one format (ART-H30)`);
+    assert.ok(logs.log.some((l) => l.includes("Client disconnected")),
+      `${name} no longer answers the 'Client disconnected' grep (ART-H30)`);
+  }
+});
