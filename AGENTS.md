@@ -191,7 +191,16 @@ stdout after the `/stats` row drops at the transport close event; since ART-H29 
 **shutdowns** are one contract too — `server.js`'s shutdown calls its cleanup per
 session and `claude-proxy` walks its ledger through the same one-shot guard at close
 code **1001** `Server shutting down`, so every row's spend lands in stdout before
-either proxy exits. The `project` and `colony` query
+either proxy exits. Since ART-H30 the connect/disconnect **surrounding** lines are
+a deliberate per-proxy decision, not drift: the relay prints identity
+(`[s-N] Client connected from <ip> (<origin>) — project:<p> colony:<c>`, then
+`[s-N] Client disconnected` — its ledger row is added AFTER the accept log, so a
+capacity read there would exclude the session just admitted), and the director
+prints capacity (`[claude-proxy] Client connected (n/5)` /
+`Client disconnected (n/5)` — read after the ledger add/drop, no project/colony
+identity exists in its protocol). Both share the `Client connected` /
+`Client disconnected` grep nouns, one print site each, pinned key-for-key by the
+ART-H30 fence plus behavioral legs. The `project` and `colony` query
 params are required — a connection missing either is closed with 4400.
 
 **Shared libraries** (lib/):
