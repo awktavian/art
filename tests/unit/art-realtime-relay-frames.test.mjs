@@ -208,10 +208,15 @@ function loadProxy(relPath, { env = {}, turnUsage = null, beatJson = null } = {}
     listen: () => {},
     close: (cb) => { if (cb) cb(); },
   };
+  // ART-H26: keep the request handler the proxy registers so /health and /stats
+  // legs can knock on the HTTP door without a listening socket.
+  let httpHandler = null;
   const signals = {};
   const context = vm.createContext({
     __deps: {
-      http: { createServer: () => httpServer },
+      http: {
+        createServer: (fn) => { httpHandler = fn; return httpServer; },
+      },
       ws: { WebSocketServer: FakeWebSocketServer, WebSocket: FakeWebSocket },
       "./cost-meter.js": CostMeterModule,
       "./proxy-guards.js": Guards,
@@ -253,6 +258,28 @@ function loadProxy(relPath, { env = {}, turnUsage = null, beatJson = null } = {}
       const client = wss.connect(req);
       const upstream = instances.filter((w) => String(w.url).startsWith("wss://")).at(-1);
       return { client, upstream };
+    },
+    // ART-H26: drive the proxy's HTTP handler in-process (no socket): a fake
+    // res records writeHead/setHeader/end the way both proxies use them.
+    request(overrides = {}) {
+      if (!httpHandler) throw new Error("proxy registered no HTTP request handler — /stats leg cannot run");
+      const res = {
+        statusCode: null,
+        headers: {},
+        body: "",
+        setHeader(k, v) { this.headers[k] = v; },
+        writeHead(code, hdrs) {
+          this.statusCode = code;
+          for (const [k, v] of Object.entries(hdrs || {})) this.headers[k] = v;
+          return this;
+        },
+        end(chunk) { if (chunk !== undefined && chunk !== null) this.body += String(chunk); },
+      };
+      const { headers = {}, ...rest } = overrides;
+      httpHandler({ method: "GET", url: "/stats", socket: { remoteAddress: "203.0.113.7" }, ...rest, headers }, res);
+      let json = null;
+      try { json = JSON.parse(res.body); } catch { /* non-JSON body stays unreachable via json */ }
+      return { status: res.statusCode, headers: res.headers, body: res.body, json };
     },
   };
 }
@@ -782,4 +809,142 @@ test("claude-proxy.js meters through the shared CostMeter and doors the cap befo
   assert.notEqual(cap, -1, "the sink is reachable without a cost-cap check");
   assert.ok(cap < sink.indexOf("consume("), "the cost door must run before a doomed tick spends a rate token");
   assert.ok(cap < sink.indexOf("enqueueTick"), "the cost door must run BEFORE the tick enqueues to the paid sink");
+});
+
+// ------------------------------------------- claude-proxy /stats read (ART-H26)
+//
+// H25 rec 2, taken verbatim: server.js publishes /stats with per-session
+// metered cents and metered:false-until-first-billed semantics; claude-proxy
+// carried the cost cap but no operator read — the metered spend that fires
+// 4028 lived only in stdout. These legs give the director the SAME read,
+// behind the SAME origin gate, and pair it with the red pattern this family
+// established: an over-cap session must be visible in /stats BEFORE the cut.
+
+test("claude-proxy: /stats publishes metered per-session rows with metered:false until the first bill (red before the stats read)", async () => {
+  const h = loadProxy("realtime-proxy/claude-proxy.js", {
+    env: CLAUDE_ENV, // default 200¢ cap
+    turnUsage: { input_tokens: 5_000, output_tokens: 800 }, // 2.7¢ per turn
+    beatJson: BEAT_JSON,
+  });
+  const { client } = h.connect();
+
+  const first = h.request({ url: "/stats" });
+  assert.equal(first.status, 200, "claude-proxy has no /stats read — director spend lives only in stdout");
+  assert.equal(first.json.active.length, 1);
+  const r0 = first.json.active[0];
+  assert.equal(r0.metered, false, "a session with no billed turn must read metered:false, not measured-free");
+  assert.equal(r0.costCents, 0);
+  assert.equal(r0.billedResponses, 0);
+  assert.deepEqual(r0.tokens, { textIn: 0, textOut: 0, audioIn: 0, audioOut: 0 });
+  assert.equal(r0.origin, "https://awktavian.github.io");
+  assert.equal(r0.ip, "203.0.113.7");
+  assert.equal(typeof r0.created, "number");
+  assert.equal(typeof r0.durationSec, "number");
+  assert.equal(first.json.total, 1);
+  assert.equal(first.json.maxSessions, 5);
+  assert.equal(first.json.model, "claude-opus-5-5");
+  assert.deepEqual(first.json.pricesUsdPerMTok, { textIn: 3, textOut: 15, audioIn: 0, audioOut: 0 });
+  assert.equal(first.json.totalCostCents, 0);
+
+  // One completed beat makes the row metered — the number the cap acts on.
+  client.fire("message", Buffer.from(SCENE_TICK(1)), false);
+  await flush();
+  const r1 = h.request({ url: "/stats" }).json.active[0];
+  assert.equal(r1.metered, true);
+  assert.equal(r1.billedResponses, 1);
+  assert.equal(r1.costCents, 2.7);
+  assert.equal(r1.messagesIn, 1, "an admitted tick must count on the stats row");
+  assert.equal(r1.messagesOut >= 1, true, "beats sent to the client must count on the stats row");
+
+  // Disconnect drops the active row but not the lifetime total (server.js semantics).
+  client.fire("close");
+  const third = h.request({ url: "/stats" }).json;
+  assert.equal(third.active.length, 0);
+  assert.equal(third.total, 1, "total counts sessions served, not only active ones");
+});
+
+test("claude-proxy: an over-cap session shows its metered row in /stats BEFORE the 4028 cut (red first, H25 rec 2 pair)", async () => {
+  const h = loadProxy("realtime-proxy/claude-proxy.js", {
+    env: { ...CLAUDE_ENV, SESSION_COST_CAP: "1" },
+    turnUsage: { input_tokens: 100_000, output_tokens: 10_000 }, // 45¢ ≥ 1¢ cap
+    beatJson: BEAT_JSON,
+  });
+  const { client } = h.connect();
+
+  // The crossing beat completes (H25: the cap never beheads a paid turn)…
+  client.fire("message", Buffer.from(SCENE_TICK(1)), false);
+  await flush();
+  assert.ok(client.sent.some((s) => s.includes("beat_complete")));
+  assert.equal(client.closed, null);
+
+  // …and while the session is still open the operator sees it over cap —
+  // the spend that fires 4028 is readable BEFORE the cut, not only in stdout.
+  const seen = h.request({ url: "/stats" });
+  assert.equal(seen.status, 200);
+  const row = seen.json.active[0];
+  assert.equal(row.metered, true);
+  assert.ok(row.costCents >= 1, `over-cap session read ${row.costCents}¢ against a 1¢ cap`);
+  assert.equal(row.billedResponses, 1);
+  assert.equal(seen.json.totalCostCents >= 1, true);
+
+  // The cap door still cuts the next tick — the read does not replace the door.
+  client.fire("message", Buffer.from(SCENE_TICK(2)), false);
+  await flush();
+  assert.equal(client.closed?.code, 4028, "the /stats read must not weaken the 4028 door");
+});
+
+test("claude-proxy /health and /stats answer the origin gate server.js answers (behavioral equivalence, red before)", () => {
+  const gateEnv = { ALLOWED_ORIGINS: "https://allowed.test" };
+  const sv = loadProxy("realtime-proxy/server.js", { env: { ...BASE_ENV, ...gateEnv } });
+  const cl = loadProxy("realtime-proxy/claude-proxy.js", { env: { ...CLAUDE_ENV, ...gateEnv } });
+  const results = {};
+  for (const [name, h] of [["server", sv], ["claude", cl]]) {
+    const stats = h.request({ url: "/stats", headers: { origin: "https://evil.test" } });
+    assert.equal(stats.status, 403, `${name}: /stats answers a disallowed Origin`);
+    assert.deepEqual(stats.json, { error: "Origin not allowed" }, `${name}: /stats refusal shape drifted from server.js`);
+    assert.equal(stats.headers.Vary, "Origin", `${name}: cached refusal must Vary when origins are configured`);
+
+    const health = h.request({ url: "/health", headers: { origin: "https://evil.test" } });
+    assert.equal(health.status, 403, `${name}: /health is not behind the same gate as /stats`);
+
+    const ok = h.request({ url: "/health", headers: { origin: "https://allowed.test" } });
+    assert.equal(ok.status, 200, `${name}: allowed Origin refused`);
+    assert.equal(ok.headers["Access-Control-Allow-Origin"], "https://allowed.test",
+      `${name}: allowed-Origin response must echo the Origin, not '*'/absent like server.js does not`);
+
+    // Origin-less probes (Fly health checks, curl) stay reachable on both.
+    const probe = h.request({ url: "/stats" });
+    assert.equal(probe.status, 200, `${name}: origin-less probe refused — gates probes server.js still answers`);
+    assert.ok(!("Access-Control-Allow-Origin" in probe.headers),
+      `${name}: origin-less probe must not get a wildcard ACAO while origins are configured`);
+
+    results[name] = { stats, health, ok, probe };
+  }
+  // The mirror claim, stated as equality of the gate's answers, not prose:
+  assert.equal(results.claude.stats.status, results.server.stats.status);
+  assert.equal(results.claude.probe.status, results.server.probe.status);
+});
+
+test("claude-proxy.js serves /stats from the session meters behind the shared CORS gate (standing fence, ART-H26)", () => {
+  const src = readFileSync(join(PROXY_DIR, "claude-proxy.js"), "utf8");
+  assert.match(src, /['"]\/stats['"]/, "claude-proxy has no /stats route");
+  assert.match(src, /evaluateHttpCors\(/,
+    "claude-proxy /stats is not behind the shared evaluateHttpCors gate — a second CORS mechanism is a fork");
+  // The stats row reads the live meters, not a re-estimate: cents via the same
+  // round-to-2dp shape server.js publishes, metered/billedResponses/tokens fields.
+  assert.match(src, /costCents:\s*Math\.round\(/, "stats row does not publish rounded metered cents");
+  assert.match(src, /metered:\s*[\w.]+\.metered/, "stats row does not carry the metered:false-until-billed flag");
+  assert.match(src, /billedResponses:\s*[\w.]+\.responses/, "stats row does not carry billedResponses");
+  assert.match(src, /pricesUsdPerMTok:/, "stats payload does not publish the price table like server.js");
+  // The gate must precede routing: a disallowed Origin 403s before any path match.
+  const gate = src.search(/if\s*\(!cors\.allowed\)/);
+  assert.notEqual(gate, -1, "claude-proxy does not branch on the CORS verdict");
+  assert.ok(gate < src.indexOf("'/health'") && gate < src.indexOf("'/stats'"),
+    "routes are reachable before the origin gate — /stats leaks past it");
+  // Session ledger must carry per-connection meters for the rows to read from.
+  assert.match(src, /sessions\s*=\s*new Map\(/,
+    "claude-proxy has no keyed session ledger — /stats rows would have no per-session source");
+  // One shared meter module still: the read must not introduce an estimator.
+  assert.ok(!/estimateCost|priceFromStats|sessionCost\s*=/.test(src),
+    "claude-proxy reintroduced an estimated-cost mechanism on the stats path");
 });
