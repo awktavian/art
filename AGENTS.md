@@ -173,11 +173,15 @@ carry the same door via `MAX_FRAME_BYTES`, the same admission trio (`MAX_SESSION
 every director turn's `usage` block (Anthropic's own `input_tokens`/`output_tokens`) is
 metered through the shared `CostMeter` at `CLAUDE_PRICE_TEXT_{IN,OUT}_PER_MTOK`, and a
 session at `SESSION_COST_CAP` cents is cut close **4028** at its next tick, answered on the
-error channel first. Cost is metered from the provider's
+error channel first. Since ART-H26 the director also answers the operator read
+server.js has: `claude-proxy` `/health` and `/stats` sit behind the same
+`evaluateHttpCors` origin gate (disallowed Origin 403s, origin-less probes still
+reachable), and `/stats` rows carry the live per-session meter. Cost is metered from the provider's
 `usage` block — OpenAI's `response.done`, Anthropic's final message — never estimated per
-message; `/stats` rows
+message; both proxies' `/stats` rows
 carry `metered: false` until the first response is billed, so a zero there means
-"nothing charged yet" and not "measured as free". The `project` and `colony` query
+"nothing charged yet" and not "measured as free" — and an over-cap director session
+is therefore readable in `/stats` before its next tick is cut. The `project` and `colony` query
 params are required — a connection missing either is closed with 4400.
 
 **Shared libraries** (lib/):
@@ -238,6 +242,8 @@ as real as the prices behind it.
 
 Health: `http://localhost:8766/health`
 Stats: `http://localhost:8766/stats`
+Claude director (when run): health `http://localhost:8767/health`, stats
+`http://localhost:8767/stats` — same shape and origin gate (ART-H26).
 
 ## Other Shared Libraries (lib/)
 

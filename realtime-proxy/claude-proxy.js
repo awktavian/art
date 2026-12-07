@@ -32,6 +32,13 @@
  *   ALLOWED_ORIGINS      — comma-separated origins (default: all; ART-H24).
  *                          Same budget as server.js: each proxy caps its own
  *                          fan-out to its own paid sink.
+ *
+ * HTTP reads: /health and, since ART-H26, /stats — the director-side twin of
+ * server.js's /stats: per-session metered cents with the metered:false-until-
+ * first-billed semantics, so an operator sees what a session costs BEFORE the
+ * 4028 cut rather than only in stdout. Both sit behind the same
+ * evaluateHttpCors origin gate server.js answers (disallowed Origin 403s;
+ * origin-less probes stay reachable for health checks).
  */
 
 import { createServer } from 'http';
@@ -41,6 +48,7 @@ import { CostMeter } from './cost-meter.js';
 import {
   TokenBucket,
   createDirectorSession,
+  evaluateHttpCors,
   evaluateRelayFrame,
   isWsOriginAllowed,
   parseClaudeProxyConfig,
@@ -81,7 +89,50 @@ const anthropic = new Anthropic({ apiKey: API_KEY });
 // stream open; before this, `new WebSocketServer` admitted unbounded concurrent
 // clients, so a fan-out of sockets was a fan-out of paid sinks. Tracks admitted
 // sockets only — a connection refused at the origin or capacity door never enters.
-const sessions = new Set();
+// ART-H26: Set → Map so /stats can read each session's live meter and identity,
+// mirroring server.js's ledger (id -> record) rather than inventing a parallel
+// census. The capacity door still reads sessions.size.
+const sessions = new Map(); // sessionId -> { ws, meter, created, ip, origin, messagesIn, messagesOut }
+let sessionCounter = 0;
+
+/**
+ * ART-H26 operator read — the director-side twin of server.js's getSessionStats.
+ * Same fields, same rounding, same metered:false-until-first-billed contract:
+ * costCents 0 on an unmetered row means "nothing charged yet", not "free".
+ * server.js's byProject/byColony aggregations have no counterpart here because
+ * director sessions carry no project/colony identity — the shape is mirrored
+ * where that identity exists, not invented where it does not.
+ */
+function getSessionStats() {
+  const active = [];
+  let totalCost = 0;
+
+  for (const [id, s] of sessions) {
+    active.push({
+      id,
+      ip: s.ip,
+      origin: s.origin,
+      costCents: Math.round(s.meter.cents * 100) / 100,
+      metered: s.meter.metered,
+      billedResponses: s.meter.responses,
+      tokens: { ...s.meter.tokens },
+      messagesIn: s.messagesIn,
+      messagesOut: s.messagesOut,
+      created: s.created,
+      durationSec: Math.round((Date.now() - s.created) / 1000),
+    });
+    totalCost += s.meter.cents;
+  }
+
+  return {
+    active,
+    total: sessionCounter,
+    maxSessions: MAX_SESSIONS,
+    model: MODEL,
+    pricesUsdPerMTok: PRICES,
+    totalCostCents: Math.round(totalCost * 100) / 100,
+  };
+}
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SYSTEM PROMPT — The AI Director
@@ -153,7 +204,22 @@ JSON Schema:
 // ═══════════════════════════════════════════════════════════════════════════
 
 const httpServer = createServer((req, res) => {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+  // ART-H26: the gate is server.js's, not a new one — evaluateHttpCors answers
+  // /health and /stats alike (disallowed Origin 403s, origin-less probes stay
+  // reachable for Fly health checks / curl, ACAO echoes the allowed Origin).
+  // This replaces the unconditional `Access-Control-Allow-Origin: *`.
+  const cors = evaluateHttpCors(req.headers.origin, ALLOWED_ORIGINS);
+  if (cors.varyOrigin) {
+    res.setHeader('Vary', 'Origin');
+  }
+  if (!cors.allowed) {
+    res.writeHead(403, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'Origin not allowed' }));
+    return;
+  }
+  if (cors.allowOriginHeader) {
+    res.setHeader('Access-Control-Allow-Origin', cors.allowOriginHeader);
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
 
@@ -170,8 +236,14 @@ const httpServer = createServer((req, res) => {
     return;
   }
 
+  if (parsedUrl?.pathname === '/stats') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(getSessionStats()));
+    return;
+  }
+
   res.writeHead(404, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ error: 'Connect via WebSocket' }));
+  res.end(JSON.stringify({ error: 'Not found. Use /health or /stats, or connect via WebSocket.' }));
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -185,7 +257,9 @@ const wss = new WebSocketServer({ server: httpServer, maxPayload: MAX_FRAME_BYTE
 function safeWsSend(ws, payload) {
   if (ws.readyState === WebSocket.OPEN) {
     ws.send(JSON.stringify(payload));
+    return true;
   }
+  return false;
 }
 
 wss.on('connection', (ws, req) => {
@@ -209,7 +283,6 @@ wss.on('connection', (ws, req) => {
     ws.close(4029, `Director at capacity (${MAX_SESSIONS} sessions)`);
     return;
   }
-  sessions.add(ws);
 
   // Door 3 — per-session token bucket, minted from the shared proxy-guards
   // TokenBucket (server.js RATE_TOKENS_PER_SEC / RATE_BUCKET_MAX budget).
@@ -224,10 +297,28 @@ wss.on('connection', (ws, req) => {
   // nothing estimated.
   const meter = new CostMeter(PRICES);
 
+  // ART-H26: the ledger row /stats reads — meter, identity and the frame
+  // counters, keyed like server.js's sessions Map. x-forwarded-for first
+  // (behind Fly), null-not-'unknown' for absent fields, same as server.js:
+  // a missing Origin and a literal 'unknown' Origin stay distinguishable.
+  const sessionId = `d-${++sessionCounter}`;
+  const ip = req?.headers?.['x-forwarded-for']?.split(',')[0]?.trim()
+    || req?.socket?.remoteAddress
+    || null;
+  const record = { ws, meter, created: Date.now(), ip, origin, messagesIn: 0, messagesOut: 0 };
+  sessions.set(sessionId, record);
+
+  // Per-connection send: the safeWsSend contract plus the messagesOut count
+  // server.js maintains for its rows (door refusals and beats alike count —
+  // every frame that reaches the socket, not every frame that reached a sink).
+  const send = (payload) => {
+    if (safeWsSend(ws, payload)) record.messagesOut += 1;
+  };
+
   console.log(`[claude-proxy] Client connected (${sessions.size}/${MAX_SESSIONS})`);
 
   const session = createDirectorSession({
-    send: (payload) => safeWsSend(ws, payload),
+    send,
     onLogError: (kind, detail) => {
       if (kind === 'parse') {
         console.error('[claude-proxy] Failed to parse response:', detail);
@@ -274,7 +365,7 @@ wss.on('connection', (ws, req) => {
     // exists to stop. The refusal answers on the error channel (scene-director.js
     // surfaces it and stops its loop when the 4028 close lands), then closes.
     if (meter.cents >= SESSION_COST_CAP) {
-      safeWsSend(ws, {
+      send({
         type: 'error',
         message: 'session cost limit reached — director capped',
         cost_cents: Math.round(meter.cents * 100) / 100,
@@ -289,7 +380,7 @@ wss.on('connection', (ws, req) => {
     // answers on the error channel (scene-director.js reschedules its loop there,
     // never on a silent drop) and does NOT enqueue: the fan-out stops here.
     if (!bucket.consume()) {
-      safeWsSend(ws, {
+      send({
         type: 'error',
         message: 'rate limited — director tick budget exhausted',
         retry_after_ms: Math.ceil(1000 / RATE_TOKENS_PER_SEC),
@@ -299,22 +390,25 @@ wss.on('connection', (ws, req) => {
 
     try {
       if (frame.event.type === 'scene_tick') {
+        // Count like server.js: an admitted frame that reaches the sink, not a
+        // frame the doors refused above.
+        record.messagesIn += 1;
         await session.enqueueTick(frame.event);
       }
     } catch (err) {
       console.error('[claude-proxy] Error:', err.message);
-      safeWsSend(ws, { type: 'error', message: err.message });
+      send({ type: 'error', message: err.message });
     }
   });
 
   ws.on('close', () => {
-    sessions.delete(ws);
+    sessions.delete(sessionId);
     session.close();
     console.log(`[claude-proxy] Client disconnected (${sessions.size}/${MAX_SESSIONS})`);
   });
 
   ws.on('error', (err) => {
-    sessions.delete(ws);
+    sessions.delete(sessionId);
     session.close();
     console.error('[claude-proxy] Socket error:', err.message);
   });
@@ -345,5 +439,6 @@ httpServer.listen(PORT, () => {
   console.log(`  Cost cap: ${SESSION_COST_CAP}¢/session (metered from Anthropic usage, close 4028)`);
   console.log(`  Max sessions: ${MAX_SESSIONS} · rate ${RATE_TOKENS_PER_SEC}/s (burst ${RATE_BUCKET_MAX})`);
   console.log(`  Health: http://localhost:${PORT}/health`);
+  console.log(`  Stats:  http://localhost:${PORT}/stats (metered cents per session, metered:false until billed)`);
   console.log(`  Connect via WebSocket for scene direction`);
 });
