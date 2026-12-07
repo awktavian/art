@@ -40,7 +40,11 @@
  * body server.js publishes — {status, sessions, maxSessions, uptime} — so one
  * dashboard probe reads both proxies alike. Both sit behind the same
  * evaluateHttpCors origin gate server.js answers (disallowed Origin 403s;
- * origin-less probes stay reachable for health checks).
+ * origin-less probes stay reachable for health checks). Since ART-H28 the
+ * close path also prints server.js's end-of-session summary — [id] Session
+ * ended — <duration>s, <in>↑ <out>↓, <cents>¢ metered over <n> response(s)
+ * (or 'nothing billed (…)') — so the spend survives in stdout after the
+ * /stats row drops, and one grep format covers both proxies.
  */
 
 import { createServer } from 'http';
@@ -413,16 +417,33 @@ wss.on('connection', (ws, req) => {
     }
   });
 
+  // ART-H28 (H27 rec 2): end-of-session cost summary — server.js's cleanup
+  // prints this at every disconnect; the /stats row drops at the transport
+  // close event, so stdout is the only record of what a finished session cost.
+  // Same shape server.js states, read from THIS session's own CostMeter: no
+  // extra fields, one grep format across both proxies' logs. The ledger drop
+  // is the one-shot guard — an error followed by a close prints once, not
+  // twice, and never zero.
+  const logSessionEnd = () => {
+    const duration = Math.round((Date.now() - record.created) / 1000);
+    const cost = meter.metered
+      ? `${(Math.round(meter.cents * 100) / 100).toFixed(2)}¢ metered over ${meter.responses} response(s)`
+      : 'nothing billed (no final-message usage received)';
+    console.log(`[${sessionId}] Session ended — ${duration}s, ${record.messagesIn}↑ ${record.messagesOut}↓, ${cost}`);
+  };
+
   ws.on('close', () => {
-    sessions.delete(sessionId);
+    const wasLedgered = sessions.delete(sessionId);
     session.close();
     console.log(`[claude-proxy] Client disconnected (${sessions.size}/${MAX_SESSIONS})`);
+    if (wasLedgered) logSessionEnd();
   });
 
   ws.on('error', (err) => {
-    sessions.delete(sessionId);
+    const wasLedgered = sessions.delete(sessionId);
     session.close();
     console.error('[claude-proxy] Socket error:', err.message);
+    if (wasLedgered) logSessionEnd();
   });
 });
 
