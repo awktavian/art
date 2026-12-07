@@ -183,7 +183,11 @@ still reachable), with `/stats` rows carrying the live per-session meter. Cost i
 message; both proxies' `/stats` rows
 carry `metered: false` until the first response is billed, so a zero there means
 "nothing charged yet" and not "measured as free" — and an over-cap director session
-is therefore readable in `/stats` before its next tick is cut. The `project` and `colony` query
+is therefore readable in `/stats` before its next tick is cut. Since ART-H28 the
+disconnect **logs** are one format too: both cleanup paths print
+`[id] Session ended — <duration>s, <in>↑ <out>↓, <cents>¢ metered over <n> response(s)`
+(or `nothing billed (…)` until the first bill), so end-of-session spend survives in
+stdout after the `/stats` row drops at the transport close event. The `project` and `colony` query
 params are required — a connection missing either is closed with 4400.
 
 **Shared libraries** (lib/):
