@@ -48,7 +48,12 @@
  * shutdown() walks the ledger through the same one-shot guard before exit —
  * each outstanding row prints its summary and closes 1001 'Server shutting
  * down', exactly as server.js's shutdown calls cleanup per session — so no
- * session's spend dies silently with the process either way.
+ * session's spend dies silently with the process either way. Since ART-H31
+ * the REFUSALS are countable too: the origin (4003), capacity (4029) and
+ * cost-cap (4028) doors each print one shared refusal census line —
+ * '[reject] <who> <reason> (<code>, <knob>)' — byte-identical across the
+ * pair for the same socket, so stdout answers refused and cap-cut sessions
+ * as well as admitted ones.
  */
 
 import { createServer } from 'http';
@@ -288,18 +293,36 @@ wss.on('connection', (ws, req) => {
   // Anthropic sink with no origin check, no session cap and no rate limit —
   // admission was the one dimension the frame door could not see.
   const origin = req?.headers?.origin ?? null;
+  // ART-H31: the address read moves above the doors — the same expression the
+  // ledger row used (xff-first behind Fly, null-not-'unknown' for absent) — so
+  // a refused socket can be named in the refusal census. Both doors run BEFORE
+  // sessions.set, so no id exists to key them on; the ip/origin pair is what
+  // this file honestly knows at that point, and the H31 fence pins it raw.
+  const ip = req?.headers?.['x-forwarded-for']?.split(',')[0]?.trim()
+    || req?.socket?.remoteAddress
+    || null;
 
   // Door 1 — origin (matches server.js 4003). Absent Origin only fails closed
   // when ALLOWED_ORIGINS is configured; a same-origin/no-header client still
-  // reaches the door otherwise.
+  // reaches the door otherwise. ART-H31: the refusal prints server.js's shared
+  // census line — byte-identical for the same ip and Origin on both proxies.
   if (!isWsOriginAllowed(origin, ALLOWED_ORIGINS)) {
+    console.warn(
+      `[reject] ${ip ?? '(no client address)'} (${origin ?? '(no Origin header)'}) ` +
+        `origin not allowed (4003, ALLOWED_ORIGINS)`
+    );
     ws.close(4003, 'Origin not allowed');
     return;
   }
 
   // Door 2 — capacity (matches server.js 4029). Checked before the ledger add so
-  // a refused socket never counts against the budget.
+  // a refused socket never counts against the budget — and, since ART-H31,
+  // censused: the same (n/limit) read the door acts on, in the shared format.
   if (sessions.size >= MAX_SESSIONS) {
+    console.warn(
+      `[reject] ${ip ?? '(no client address)'} (${origin ?? '(no Origin header)'}) ` +
+        `at capacity ${sessions.size}/${MAX_SESSIONS} (4029, MAX_SESSIONS)`
+    );
     ws.close(4029, `Director at capacity (${MAX_SESSIONS} sessions)`);
     return;
   }
@@ -318,13 +341,12 @@ wss.on('connection', (ws, req) => {
   const meter = new CostMeter(PRICES);
 
   // ART-H26: the ledger row /stats reads — meter, identity and the frame
-  // counters, keyed like server.js's sessions Map. x-forwarded-for first
-  // (behind Fly), null-not-'unknown' for absent fields, same as server.js:
-  // a missing Origin and a literal 'unknown' Origin stay distinguishable.
+  // counters, keyed like server.js's sessions Map. The ip/origin identity is
+  // the ART-H31 hoisted read above (same expression, computed once — the
+  // refusal census and the /stats row must name the SAME address), null-not-
+  // 'unknown' for absent fields as server.js: a missing Origin and a literal
+  // 'unknown' Origin stay distinguishable.
   const sessionId = `d-${++sessionCounter}`;
-  const ip = req?.headers?.['x-forwarded-for']?.split(',')[0]?.trim()
-    || req?.socket?.remoteAddress
-    || null;
   const record = { ws, meter, created: Date.now(), ip, origin, messagesIn: 0, messagesOut: 0 };
   sessions.set(sessionId, record);
 
@@ -392,6 +414,9 @@ wss.on('connection', (ws, req) => {
         limit_cents: SESSION_COST_CAP,
         metered_responses: meter.responses,
       });
+      // ART-H31: the cut is censused by session id in the shared format — the
+      // only console trace naming 4028 used to be the startup banner.
+      console.warn(`[reject] ${sessionId} cost limit reached (4028, SESSION_COST_CAP)`);
       ws.close(4028, 'Session cost limit reached');
       return;
     }

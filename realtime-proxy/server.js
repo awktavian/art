@@ -224,14 +224,28 @@ wss.on('connection', (clientWs, req) => {
     return;
   }
 
-  // Origin check
+  // Origin check — ART-H31: the refusal is censused, not silent. Every door in
+  // this pair that refuses or cuts a session prints the shared census shape
+  // (identical in claude-proxy.js): the bracketed reject noun, who was refused,
+  // why, the close code, and the env knob an operator would turn. Admitted
+  // sessions were always countable in stdout; refused ones now are too.
   if (!isWsOriginAllowed(origin, ALLOWED_ORIGINS)) {
+    console.warn(
+      `[reject] ${ip ?? '(no client address)'} (${origin ?? '(no Origin header)'}) ` +
+        `origin not allowed (4003, ALLOWED_ORIGINS)`
+    );
     clientWs.close(4003, 'Origin not allowed');
     return;
   }
 
-  // Capacity check
+  // Capacity check — the size read is pre-add here, exactly as in claude-proxy,
+  // so the shared (n/limit) census read is honest on both sides (the H30
+  // inclusion asymmetry lives at the accept line, not this door).
   if (sessions.size >= MAX_SESSIONS) {
+    console.warn(
+      `[reject] ${ip ?? '(no client address)'} (${origin ?? '(no Origin header)'}) ` +
+        `at capacity ${sessions.size}/${MAX_SESSIONS} (4029, MAX_SESSIONS)`
+    );
     clientWs.close(4029, `Server at capacity (${MAX_SESSIONS} sessions)`);
     return;
   }
@@ -310,12 +324,17 @@ wss.on('connection', (clientWs, req) => {
       }));
 
       // Cost cap check — now against a metered number, not an invented one.
+      // ART-H31: the cut is censused by session id (this refusal HAS one) —
+      // before this, a 4028 cut left no console trace naming the cap anywhere
+      // in the pair; the Session ended summary records the spend, this line
+      // records why the session was ended.
       if (meter.cents >= SESSION_COST_CAP) {
         clientWs.send(JSON.stringify({
           type: 'proxy.session.cost_limit',
           cost_cents: Math.round(meter.cents * 100) / 100,
           limit_cents: SESSION_COST_CAP,
         }));
+        console.warn(`[reject] ${sessionId} cost limit reached (4028, SESSION_COST_CAP)`);
         cleanup(sessionId, 4028, 'Session cost limit reached');
         return;
       }
