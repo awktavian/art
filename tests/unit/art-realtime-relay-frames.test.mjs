@@ -177,8 +177,16 @@ function makeWsMocks() {
  * on its final message; null keeps turns unmetered, exactly as the SDK reports
  * for a stream that never finished. `beatJson` is what the stream emits as
  * text, so runTick can complete a beat end to end.
+ * `clock` (ART-H33) replaces the context's Date with a controllable virtual
+ * clock (makeVirtualClock): proxy bodies run inside the vm, so their Date.now
+ * reads — the rate census window included — and the TokenBucket minted with an
+ * explicit Date.now seam argument all take the virtual time, which the leg
+ * advances at will. Without `clock` the context keeps its own real Date and
+ * every prior leg runs exactly as before (production loads are native Node,
+ * where Date.now is the wall clock — the seam arg is the guards default there,
+ * so shipped behavior is unchanged by construction).
  */
-function loadProxy(relPath, { env = {}, turnUsage = null, beatJson = null } = {}) {
+function loadProxy(relPath, { env = {}, turnUsage = null, beatJson = null, clock = null } = {}) {
   const src = readFileSync(resolve(REPO, relPath), "utf8");
   const logs = { log: [], warn: [], error: [] };
   const { FakeWebSocket, FakeWebSocketServer, instances, servers } = makeWsMocks();
@@ -213,6 +221,12 @@ function loadProxy(relPath, { env = {}, turnUsage = null, beatJson = null } = {}
   let httpHandler = null;
   const signals = {};
   const context = vm.createContext({
+    // ART-H33: a leg that passes `clock` runs the proxy on virtual time — the
+    // proxy's own Date.now reads and the bucket's explicitly passed seam arg
+    // all resolve to this context object (an own Date property shadows the
+    // vm's built-in Date; proxies use only Date.now, verified by the ART-H33
+    // fence leg's site census).
+    ...(clock ? { Date: { now: () => clock.now() } } : null),
     __deps: {
       http: {
         createServer: (fn) => { httpHandler = fn; return httpServer; },
@@ -244,6 +258,9 @@ function loadProxy(relPath, { env = {}, turnUsage = null, beatJson = null } = {}
     logs,
     anthropic,
     wss,
+    // ART-H33: the leg's virtual clock (null when the load runs on real time),
+    // so rate legs can advance the window instead of sleeping through it.
+    clock,
     // ART-H29: the SIGINT/SIGTERM handlers the proxy registers (the shutdown
     // walk legs drive them in-process; the mock process.exit throws, which is
     // itself the proof the walk completed before httpServer.close).
@@ -289,6 +306,24 @@ function loadProxy(relPath, { env = {}, turnUsage = null, beatJson = null } = {}
 }
 
 const flush = () => new Promise((r) => setImmediate(r));
+
+// ART-H33: the harness clock seam. makeVirtualClock mints a controllable Date
+// for loadProxy's `clock` option. The start value is epoch-like ON PURPOSE:
+// the rate door's throttle state begins at `let rateRejectPrintedAt = 0`, and
+// the first refusal must sit past the window exactly as a real wall clock
+// always does — a zero start would swallow the first census line. Advances are
+// integer ms, so the guard comparisons (now - printedAt >= retryAfterMs) are
+// exact; bucket token amounts are only ever asserted at the cap-saturation
+// point, where the float residue cannot move the admitted count.
+const VIRTUAL_EPOCH_MS = 1_000_000_000_000;
+
+function makeVirtualClock(startMs = VIRTUAL_EPOCH_MS) {
+  let ms = startMs;
+  return {
+    now: () => ms,
+    advance: (deltaMs) => { ms += deltaMs; },
+  };
+}
 
 // ---------------------------------------------------------------- standing fence (source-level)
 
@@ -1577,6 +1612,12 @@ test("both proxies print their pinned surrounding lines end to end — identity 
 // client cannot silence another's refusals. The flood bound is proven by
 // execution (40 frames into a 2-token bucket print exactly one line) and the
 // throttle mechanism is fence-visible (one declaration + one guard per file).
+// ART-H33 converted that proof to the harness virtual clock: the leg advances
+// one controllable Date instead of sleeping 150 ms against the 100 ms window,
+// so it cannot time-flake under host load and can pin the guard CLOSED at
+// window-1 ms — the seam is `new TokenBucket(..., Date.now)`, pinned by the
+// ART-H33 fence leg; production behavior is unchanged (Date.now is the
+// constructor's own default).
 //
 // (D) PIN the HTTP 403 probe door silent. It fails the census test on its own
 // terms: the probe band has no session and no bucket, so per-connection
@@ -1955,50 +1996,108 @@ test("the rate door prints one throttled census line per window; the 403 probe d
   const OK_ORIGIN = "https://awktavian.github.io";
   const EVIL_ORIGIN = "https://evil.example";
 
+  // ART-H32 flood bound, converted by ART-H33 to the harness virtual clock:
+  // every clause below rides a clock the LEG advances — no sleep, no real-time
+  // assumption about how long a burst takes (the 150ms sleep against the 100ms
+  // window this leg used is exactly the estate's known timing-flake class).
+  // The quantities are named, not retyped: RATE_PER_SEC is the env the leg
+  // pins explicitly, WINDOW_MS is the door's own retryAfterMs expression, and
+  // the refill probe lands where the bucket cap saturates the float residue.
+  const RATE_PER_SEC = 10;
+  const WINDOW_MS = Math.ceil(1000 / RATE_PER_SEC);
+  const BUCKET_MAX = 2;
+  const rateLine = (id) => `[reject] ${id} rate limited (retry ${WINDOW_MS}ms, RATE_TOKENS_PER_SEC)`;
+
   // ── decision C: the rate refusal, censused and flood-bound by execution ──
   // RATE_BUCKET_MAX=2 (an env read both configs already honor — no new knob,
-  // un-forked) keeps the burst small: a handful of frames admitted, the rest of
-  // a tight SYNCHRONOUS 40-frame loop refused inside one window. The bound:
-  // that flood prints exactly ONE census line.
-  const sv = loadProxy("realtime-proxy/server.js", { env: { ...BASE_ENV, RATE_BUCKET_MAX: "2" } });
+  // un-forked) at the default rate: the burst admits exactly the bucket, the
+  // rest is refused inside one virtual window, and the flood prints ONE line.
+  const clock = makeVirtualClock();
+  const sv = loadProxy("realtime-proxy/server.js", {
+    env: { ...BASE_ENV, RATE_BUCKET_MAX: String(BUCKET_MAX), RATE_TOKENS_PER_SEC: String(RATE_PER_SEC) },
+    clock,
+  });
   const { client: svc } = sv.connect();
   const frame = JSON.stringify({ type: "input_audio_buffer.append", audio: "AAAA" });
+  const rateAnswers = () => svc.sent.filter((s) => s.includes('"proxy.rate_limited"')).length;
   for (let i = 0; i < 40; i += 1) svc.fire("message", Buffer.from(frame), false);
+  // Virtual time is frozen for the whole burst, so the count is exact, not a
+  // floor: 40 frames into a 2-token bucket refuse exactly 40-2 (ART-H33).
+  assert.equal(rateAnswers(), 40 - BUCKET_MAX,
+    "the burst did not admit exactly the bucket — under the virtual clock the flood is a single instant, so 40 into a 2-token bucket answer exactly 38");
   assert.equal(sv.logs.warn.length, 1,
     "40 frames into a 2-token bucket printed something other than exactly ONE rate census line — the once-per-window throttle is the whole reason the per-frame band could join the census (ART-H32)");
   const svRate = sv.logs.warn[0];
-  assert.equal(svRate, "[reject] s-1 rate limited (retry 100ms, RATE_TOKENS_PER_SEC)",
+  assert.equal(svRate, rateLine("s-1"),
     "the relay's rate census line moved off the shared format — (retry <window>ms, RATE_TOKENS_PER_SEC) names what the client is told AND the knob that sets it (ART-H32, H31's format extended)");
-  assert.ok(svc.sent.filter((s) => s.includes('"proxy.rate_limited"')).length >= 30,
-    "each refused frame still gets its wire answer — the census supplements the protocol, it does not replace it (ART-H31 doctrine carried to the rate door)");
   assert.equal(sv.logs.log.filter((l) => l.includes("Client connected")).length, 1,
     "a rate-refused client prints one accept line — refusing frames never counts as refusing (or duplicating) the session (ART-H31 floor)");
 
-  // The throttle is once per WINDOW, not once per session: after the refill
-  // window elapses the next refusal prints again — and the flood inside that
-  // new window is again exactly one line.
-  await new Promise((r) => setTimeout(r, 150));
-  for (let i = 0; i < 10; i += 1) svc.fire("message", Buffer.from(frame), false);
+  // The throttle is once per WINDOW, and the window is now leg-controlled time:
+  // one ms short of the boundary the guard is verifiably CLOSED (a real-clock
+  // leg cannot test this — sleeping 99ms against a 100ms window is the flake
+  // this conversion removes), and at exactly the boundary the next refusal
+  // prints — the second line is the same pinned shape.
+  clock.advance(WINDOW_MS - 1);
+  svc.fire("message", Buffer.from(frame), false);
+  assert.equal(sv.logs.warn.length, 1,
+    `the census guard opened ${WINDOW_MS - 1}ms into a ${WINDOW_MS}ms window — once per refill window means NOT one ms early (ART-H32 guard, boundary clause by ART-H33)`);
+  clock.advance(1);
+  svc.fire("message", Buffer.from(frame), false);
+  svc.fire("message", Buffer.from(frame), false);
   assert.equal(sv.logs.warn.length, 2,
     "the rate throttle silenced the SECOND window too — the guard is per refill window (ART-H32)");
   assert.equal(sv.logs.warn[1], svRate, "the second-window line is the same pinned shape");
   for (let i = 0; i < 20; i += 1) svc.fire("message", Buffer.from(frame), false);
   assert.equal(sv.logs.warn.length, 2, "the flood inside the second window still prints exactly one line (ART-H32 bound)");
 
+  // The refill rides the SAME virtual clock — this is the clause the
+  // sleep-based leg structurally could not have: advance the bucket's clock
+  // past saturation (2 * window at RATE_TOKENS_PER_SEC=10 refills more than
+  // BUCKET_MAX, so the cap decides and float residue cannot move the count)
+  // and the next burst admits exactly BUCKET_MAX frames. A bucket still bound
+  // to the host's wall clock (seam unwired or bypassed) admits none and this
+  // reddens — witness: the ART-H33 red run.
+  clock.advance(2 * WINDOW_MS);
+  const answersBefore = rateAnswers();
+  for (let i = 0; i < 10; i += 1) svc.fire("message", Buffer.from(frame), false);
+  assert.equal(rateAnswers() - answersBefore, 10 - BUCKET_MAX,
+    `the ${2 * WINDOW_MS}ms virtual advance did not refill the bucket — the census window moved on the harness clock while the bucket stayed on the host wall clock, the exact split ART-H33 wired shut (seam: new TokenBucket(..., Date.now))`);
+  assert.equal(sv.logs.warn.length, 3, "the third window's first refusal prints, once (ART-H32 bound, virtual clock)");
+  assert.equal(sv.logs.warn[2], svRate, "the third-window line is the same pinned shape");
+
+  const clClock = makeVirtualClock();
   const cl = loadProxy("realtime-proxy/claude-proxy.js", {
-    env: { ...CLAUDE_ENV, RATE_BUCKET_MAX: "2" },
+    env: { ...CLAUDE_ENV, RATE_BUCKET_MAX: String(BUCKET_MAX), RATE_TOKENS_PER_SEC: String(RATE_PER_SEC) },
     beatJson: BEAT_JSON,
+    clock: clClock,
   });
   const { client: clc } = cl.connect();
+  const tickAnswers = () => clc.sent.filter((s) => s.includes("rate limited — director tick budget exhausted")).length;
   for (let n = 1; n <= 40; n += 1) clc.fire("message", Buffer.from(SCENE_TICK(n)), false);
+  assert.equal(tickAnswers(), 40 - BUCKET_MAX,
+    "the director's virtual-clock burst did not admit exactly the bucket (ART-H33)");
   assert.equal(cl.logs.warn.length, 1,
     "the director's rate flood printed something other than exactly one census line (ART-H32)");
-  assert.equal(cl.logs.warn[0], "[reject] d-1 rate limited (retry 100ms, RATE_TOKENS_PER_SEC)",
+  assert.equal(cl.logs.warn[0], rateLine("d-1"),
     "the director's rate census line moved off the shared format (ART-H32)");
   assert.equal(cl.logs.warn[0].replace("[reject] d-1", "[reject] s-1"), svRate,
     "the same rate refusal reads DIFFERENTLY across the pair — decision C extends H31's one grep format to the rate door, modulo the session id it keys");
-  assert.ok(clc.sent.filter((s) => s.includes("rate limited — director tick budget exhausted")).length >= 30,
-    "the error-channel answer still goes out per refused tick — 'the bucket answers, not silence' (H24) is untouched by the census");
+  clClock.advance(WINDOW_MS - 1);
+  clc.fire("message", Buffer.from(SCENE_TICK(41)), false);
+  assert.equal(cl.logs.warn.length, 1, "the director's guard opened one ms short of the window (ART-H33 boundary clause)");
+  clClock.advance(1);
+  clc.fire("message", Buffer.from(SCENE_TICK(42)), false);
+  clc.fire("message", Buffer.from(SCENE_TICK(43)), false);
+  assert.equal(cl.logs.warn.length, 2, "the director's second window prints its one line (ART-H32, virtual clock)");
+  for (let n = 44; n <= 63; n += 1) clc.fire("message", Buffer.from(SCENE_TICK(n)), false);
+  assert.equal(cl.logs.warn.length, 2, "the director's flood inside the second window prints nothing more (ART-H32 bound)");
+  clClock.advance(2 * WINDOW_MS);
+  const clAnswersBefore = tickAnswers();
+  for (let n = 64; n <= 73; n += 1) clc.fire("message", Buffer.from(SCENE_TICK(n)), false);
+  assert.equal(tickAnswers() - clAnswersBefore, 10 - BUCKET_MAX,
+    "the director's bucket did not refill on the harness clock — the seam is unwired on this side of the pair (ART-H33)");
+  assert.equal(cl.logs.warn.length, 3, "the director's third window prints once too (ART-H32 bound, virtual clock)");
   await flush();
   clc.fire("close");
 
@@ -2033,4 +2132,39 @@ test("the rate door prints one throttled census line per window; the 403 probe d
         "no probe touched the director ledger — /health stays 0 (ART-H31 floor)");
     }
   }
+});
+
+// ART-H33 (harness-clock modernization, H32 rec 3): the node:vm harness can
+// now run the rate legs on ONE controllable clock (loadProxy `clock`), because
+// the bucket is minted with its clock seam EXPLICIT — the third arg of the
+// shared proxy-guards TokenBucket constructor. In production that arg is the
+// constructor's own default (`nowFn = Date.now`), so shipped runtime output is
+// unchanged byte-for-byte; inside the vm the same expression resolves to the
+// context's Date, which the harness replaces — bucket refill and census window
+// move together, so the ART-H32 flood leg advances time instead of sleeping
+// through it. This leg makes the whole wall-clock surface of the pair
+// fence-visible — the site census below IS the audit table this lane produced
+// before editing (server.js: stats durationSec, ledger created stamp, rate
+// census window, disconnect summary; claude-proxy.js: the same four sites).
+// A future lane that reads time anywhere else — or that drops the seam arg and
+// re-splits bucket from window — reddens here in the SAME commit's test run,
+// not in a nightly flake at load 40.
+test("the proxies read the wall clock only at the pinned sites and mint their buckets on the harness-visible seam (standing fence, ART-H33)", () => {
+  const svSrc = readFileSync(join(PROXY_DIR, "server.js"), "utf8");
+  const clSrc = readFileSync(join(PROXY_DIR, "claude-proxy.js"), "utf8");
+  for (const [name, src] of [["server.js", svSrc], ["claude-proxy.js", clSrc]]) {
+    assert.equal((src.match(/new TokenBucket\(/g) || []).length, 1,
+      `${name}: not exactly one TokenBucket mint — one bucket per session, minted once in the connection scope (door history ART-H24, seam pinned by ART-H33)`);
+    assert.equal((src.match(/new TokenBucket\(RATE_TOKENS_PER_SEC, RATE_BUCKET_MAX, Date\.now\)/g) || []).length, 1,
+      `${name}: the rate bucket left its explicit clock seam — the third arg IS how the node:vm harness runs bucket refill and the census window on one virtual clock (in production Date.now is the proxy-guards default, so runtime output is unchanged). Dropping it re-splits the clocks and turns the ART-H32 window clauses back into sleeps: move the seam AND the harness clock handling AND this pin in the SAME commit (ART-H33)`);
+    assert.equal((src.match(/Date\.now\(\)/g) || []).length, 4,
+      `${name}: the wall clock is read at exactly four sites — /stats durationSec, the ledger created stamp, the rate census window, the disconnect summary duration (the ART-H33 audit table). A fifth Date.now() is a new time dependency: give it the same harness handle or flip this pin plus the band rationale in the SAME commit`);
+    assert.equal((src.match(/setTimeout\(\(\) => process\.exit\(1\), 3000\)/g) || []).length, 1,
+      `${name}: the shutdown kill timer moved shape or multiplied — exactly one per file, and loadProxy stubs setTimeout, so no leg rides it (ART-H33 audit)`);
+  }
+  // The seam itself lives in the shared guards module — read-only here (the
+  // file is a fence); naming the constructor keeps the dependency greppable.
+  const guardsSrc = readFileSync(join(PROXY_DIR, "proxy-guards.js"), "utf8");
+  assert.match(guardsSrc, /constructor\(tokensPerSec = 10, maxTokens = 30, nowFn = Date\.now\) \{/,
+    "proxy-guards TokenBucket lost the injectable nowFn default — that arg is ART-H33's seam; proxy-guards is a fence, so a signature move means moving the whole rate band and every pin above in ONE commit");
 });
