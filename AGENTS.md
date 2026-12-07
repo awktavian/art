@@ -226,8 +226,17 @@ unthrottled; a keyed throttle grows unbounded state on attacker-chosen keys)
 and the byte-pinned 403 body already names the refusal to its caller (H26/H27
 bodies untouched). Both decisions are mechanically pinned — the rate line, its
 guard and the silent 403 block in the ART-H32 clause of the same H31 fence,
-with the flood bound proven by execution. The `project` and `colony` query
-params are required — a connection missing either is closed with 4400.
+with the flood bound proven by execution. Since ART-H33 that proof runs on a
+harness **virtual clock**: each bucket is minted with the shared guards'
+`nowFn` seam explicit (`Date.now` as the third constructor arg — the
+parameter's own default, so shipped runtime behavior is byte-identical), the
+node:vm harness can swap its context `Date`, and the rate legs advance time
+instead of sleeping 150 ms against the 100 ms window — no timing-dependent
+leg left in the suite, and the whole wall-clock surface of the pair (four
+`Date.now()` read sites per proxy plus the seam) is fence-pinned so a future
+silent time read reddens the harness, not a nightly under load. The
+`project` and `colony` query params are required — a connection missing
+either is closed with 4400.
 
 **Shared libraries** (lib/):
 - `realtime-endpoint.js` — the ONE place a proxy URL is decided; no silent localhost
