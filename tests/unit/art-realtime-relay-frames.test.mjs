@@ -1512,3 +1512,355 @@ test("both proxies print their pinned surrounding lines end to end — identity 
       `${name} no longer answers the 'Client disconnected' grep (ART-H30)`);
   }
 });
+
+// --------------------------------- error/close/reject band (ART-H31)
+//
+// ART-H30 rec 1, verbatim-first: the next asymmetry on this surface is the
+// ERROR/REJECT band, measured at 574031f — server.js prints '[s-N] Client error:
+// <msg>' while claude-proxy prints '[claude-proxy] Socket error: <msg>' (different
+// noun AND prefix for the same event), frame rejects differ only in prefix, and
+// BOTH proxies refuse origin 4003 and capacity 4029 silently (the relay's
+// '[reject] … omitted required query param(s)' is the only refusal line in the
+// pair) while a 4028 cost-cap cut prints nothing in either file. This lane takes
+// the H30 decision discipline on both halves:
+//
+// (A) PIN the error/frame-reject pairs as they exist at 574031f — each is an
+// honest per-file shape, recorded with its rationale inside the fence:
+//   • transport error pair: the relay keys EVERY per-session line '[s-N] …'
+//     because it multiplexes up to MAX_SESSIONS sessions in one stdout — an
+//     unkeyed relay error could not be attributed. The director's transport-
+//     error line carries the H24-era process prefix; its census keying lives in
+//     the '[d-N] Session ended' row the SAME one-shot guard prints beside it
+//     (H28), so the pairing survives without a key on this line. sessionId IS in
+//     scope there — keying it is a possible future unification, and that lane
+//     must flip these pins and the behavioral legs in ONE commit, never a
+//     drive-by (H30 rec 3's update-together set).
+//   • frame rejects: the relay must qualify 'Client frame rejected' because it
+//     keeps a SECOND 'Upstream frame rejected' site (different sockets,
+//     different close codes: 4413/4400 vs 4503); the director has one inbound
+//     socket, so its bare 'Frame rejected' needs no qualifier. The shapes are
+//     otherwise identical — same verb, same (${violation}) payload.
+//   • relay-only 'Upstream …' sites: the director has no upstream WebSocket —
+//     its paid sink is the Anthropic SDK, whose failures answer on the
+//     director-only 'API error:' / 'Failed to parse response:' / 'Error:'
+//     channels. Absence on either side is structural, not drift; the fence
+//     pins each family to its file.
+//
+// (B) UNIFY the refusal census: every silent refusal now prints ONE shared
+// line on both proxies — '[reject] <who> <reason> (<close code>, <knob>)' —
+// naming the code, the reason and the env knob (ALLOWED_ORIGINS / MAX_SESSIONS
+// / SESSION_COST_CAP) behind each door. The operator-value argument (H30 rec 1,
+// H28 rec): admitted sessions were countable in stdout, refused and cap-cut
+// ones were not. Unlike H30's accept lines, BOTH files test the capacity door
+// BEFORE their ledger add, so the '${sessions.size}/${MAX_SESSIONS}' read is
+// honest in both directions and the capacity line can be shared byte-for-byte.
+// Pre-admission refusals (4003, 4029) name the socket exactly like the relay's
+// existing '[reject]' line does — ip + Origin with the same raw fallback
+// literals — because no session id exists yet; the cap cut (4028) keys the
+// session, since it HAS one. The relay's 4400 'omitted required query
+// param(s)' line predates this format and stays untouched: its door is the
+// relay's protocol (project/colony params the director's protocol never
+// defines), not an env knob, so there is no knob to name — grepping 'reject'
+// now counts every refusal the pair makes.
+
+/**
+ * Every console.log/warn/error statement in `src` whose text contains `needle`,
+ * as {raw, canon}. canon collapses ${expr} to ${}, joins backtick-concatenated
+ * template pieces, folds whitespace, and strips source wrapping after '(' and
+ * before the closing ')' (the ART-H30 normalized-template technique generalized
+ * to all three console methods — the error/reject band prints on each). Two
+ * statements are canon-equal exactly when they print the same shape, whatever
+ * wrap style each file uses.
+ */
+function bandConsoleStatements(src, needle) {
+  const seen = new Set();
+  const out = [];
+  let from = 0;
+  for (;;) {
+    const at = src.indexOf(needle, from);
+    if (at === -1) break;
+    from = at + needle.length;
+    const start = Math.max(
+      src.lastIndexOf("console.log(", at),
+      src.lastIndexOf("console.warn(", at),
+      src.lastIndexOf("console.error(", at),
+    );
+    if (start === -1) continue;
+    let depth = 0;
+    let end = -1;
+    for (let i = src.indexOf("(", start); i < src.length; i += 1) {
+      if (src[i] === "(") depth += 1;
+      else if (src[i] === ")") {
+        depth -= 1;
+        if (depth === 0) { end = i; break; }
+      }
+    }
+    if (end === -1 || at > end) continue; // needle lives outside this statement
+    const raw = src.slice(start, end + 1);
+    if (seen.has(raw)) continue; // one statement, several needle hits
+    seen.add(raw);
+    const canon = raw
+      .replace(/\$\{[^}]*\}/g, "${}")
+      .replace(/`\s*\+\s*`/g, "")
+      .replace(/\s+/g, " ")
+      .replace(/(console\.\w+\()\s+/g, "$1")
+      .replace(/\s+\)$/g, ")");
+    out.push({ raw, canon });
+  }
+  return out;
+}
+
+test("error/reject band shapes are pinned per-pair and the refusal census is one shared format (standing fence, ART-H31)", () => {
+  const svSrc = readFileSync(join(PROXY_DIR, "server.js"), "utf8");
+  const clSrc = readFileSync(join(PROXY_DIR, "claude-proxy.js"), "utf8");
+
+  const pinSites = (src, needle, expected, name) => {
+    const sites = bandConsoleStatements(src, needle);
+    assert.equal(sites.length, expected.length,
+      `${name}: '${needle}' prints from ${sites.length} console site(s), expected ${expected.length} — one site per pinned shape (ART-H31); re-read THAT file, updating every H31 pin in one commit is a decision, not an accident`);
+    for (let i = 0; i < expected.length; i += 1) {
+      assert.equal(sites[i].canon, expected[i],
+        `${name}: the '${needle}' line moved off its pinned shape — re-read THAT file, do not fork the fence (ART-H31)`);
+    }
+    return sites;
+  };
+
+  // ── decision B: the refusal census, shared byte-for-byte across the pair ──
+  // Source order in both files: doors first, cap cut last.
+  const SV_REJECT = [
+    'console.warn(`[reject] ${} (${}) omitted required query param(s): ${}`)',
+    'console.warn(`[reject] ${} (${}) origin not allowed (4003, ALLOWED_ORIGINS)`)',
+    'console.warn(`[reject] ${} (${}) at capacity ${}/${} (4029, MAX_SESSIONS)`)',
+    'console.warn(`[reject] ${} cost limit reached (4028, SESSION_COST_CAP)`)',
+  ];
+  const svReject = pinSites(svSrc, "[reject] ", SV_REJECT, "server.js");
+  const clReject = pinSites(clSrc, "[reject] ", SV_REJECT.slice(1), "claude-proxy.js");
+  // The director's three census lines are the relay's three unified lines,
+  // canon-equal — one grep format counts every 4003/4029/4028 refusal on both
+  // proxies. The relay's 4400 line has no director counterpart: its door is
+  // the relay's required query params, which the director's protocol does not
+  // define (the H30 identity-payload rationale, one door deeper).
+  assert.deepEqual(clReject.map((s) => s.canon), SV_REJECT.slice(1),
+    "the refusal census diverged across the pair — decision B unified it; re-read both files and update all pins in the SAME commit");
+  assert.equal(bandConsoleStatements(clSrc, "omitted required query param").length, 0,
+    "claude-proxy grew the relay's 4400 protocol door — project/colony params exist only in the relay protocol (ART-H30 rationale)");
+
+  // Raw-field discipline (ART-H30 lineage) on the shared lines:
+  for (const [name, sites] of [["server.js", svReject.slice(1)], ["claude-proxy.js", clReject]]) {
+    const [originSite, capacitySite, costSite] = sites;
+    for (const st of [originSite, capacitySite]) {
+      assert.ok(st.raw.includes("${ip ?? '(no client address)'}") && st.raw.includes("${origin ?? '(no Origin header)'}"),
+        `${name}: a pre-admission census line dropped the raw fallback literals — refusals name the socket exactly like the relay's existing refusal line does (ART-H31)`);
+      assert.ok(!st.raw.includes("${sessionId}"),
+        `${name}: a pre-admission census line references a session id that does not exist at that door — both doors run BEFORE the ledger add (ART-H31)`);
+    }
+    assert.ok(capacitySite.raw.includes("${sessions.size}") && capacitySite.raw.includes("${MAX_SESSIONS}"),
+      `${name}: the 4029 census lost its capacity read — both files check the door before the add, so this read is honest on each side (ART-H31)`);
+    assert.ok(costSite.raw.includes("${sessionId}") && !/sessions\.size|project:|colony:/.test(costSite.raw),
+      `${name}: the 4028 census keys the session it cut — nothing more, nothing less (ART-H31)`);
+  }
+
+  // ── decision A: the error and frame-reject pairs, pinned as differing ──
+  // Transport errors — same event, deliberately different nouns. Unifying this
+  // pair (keying the director line '[d-N]', or renaming either noun) means
+  // flipping BOTH pins below AND the behavioral capture in ONE commit.
+  pinSites(svSrc, "Client error:", ['console.error(`[${}] Client error:`, err.message)'], "server.js");
+  pinSites(svSrc, "Socket error:", [], "server.js");
+  pinSites(clSrc, "Socket error:", ["console.error('[claude-proxy] Socket error:', err.message)"], "claude-proxy.js");
+  pinSites(clSrc, "Client error:", [], "claude-proxy.js");
+
+  // Frame rejects — identical verb+payload shape, prefix per file. The relay's
+  // qualifier is load-bearing (two rejected-socket families); the director has
+  // one inbound socket and says so bare.
+  pinSites(svSrc, "Client frame rejected", ['console.warn(`[${}] Client frame rejected (${})`)'], "server.js");
+  pinSites(svSrc, "Frame rejected (", [], "server.js"); // the relay never rejects a bare-noun frame line
+  pinSites(clSrc, "Frame rejected (", ['console.warn(`[claude-proxy] Frame rejected (${})`)'], "claude-proxy.js");
+
+  // Relay-only upstream lifecycle: the director has no upstream socket.
+  pinSites(svSrc, "Upstream error:", ['console.error(`[${}] Upstream error:`, err.message)'], "server.js");
+  pinSites(svSrc, "Upstream closed:", ['console.log(`[${}] Upstream closed: ${} ${}`)'], "server.js");
+  pinSites(svSrc, "Upstream frame rejected", ['console.warn(`[${}] Upstream frame rejected (${})`)'], "server.js");
+  assert.ok(!clSrc.includes("Upstream"),
+    "claude-proxy grew an 'Upstream' console site — the director has no upstream WebSocket; its sink errors answer on the channels below (ART-H31)");
+
+  // Director-only provider channels: the relay forwards OpenAI frames verbatim
+  // and parses no model content.
+  pinSites(clSrc, "API error:", ["console.error('[claude-proxy] API error:', detail)"], "claude-proxy.js");
+  pinSites(clSrc, "Failed to parse response:", ["console.error('[claude-proxy] Failed to parse response:', detail)"], "claude-proxy.js");
+  pinSites(clSrc, "] Error:", ["console.error('[claude-proxy] Error:', err.message)"], "claude-proxy.js");
+  pinSites(svSrc, "API error:", [], "server.js");
+  pinSites(svSrc, "] Error:", [], "server.js");
+
+  // The wire close reasons stay per-file on purpose: 'Server at capacity'
+  // names the relay, 'Director at capacity' names the sink the CLIENT chose —
+  // what the client receives. The CENSUS reason ('at capacity n/m') is the
+  // shared grep shape. Pinning the difference so neither side silently drifts.
+  assert.match(svSrc, /close\(4029, `Server at capacity/,
+    "server.js's 4029 wire reason moved — the per-file close reasons are the pinned-sameness-of-shape/difference-of-payload decision (ART-H31); update the behavioral legs in the SAME commit");
+  assert.match(clSrc, /close\(4029, `Director at capacity/,
+    "claude-proxy's 4029 wire reason moved (ART-H31)");
+
+  // One census site per refusal code per file — a refusal re-added elsewhere
+  // silently, or a census line duplicated, reddens here (H30's
+  // exactly-one-print-site-per-noun clause, carried onto the refusal band).
+  for (const [name, src] of [["server.js", svSrc], ["claude-proxy.js", clSrc]]) {
+    for (const tag of ["(4003, ALLOWED_ORIGINS)", "(4029, MAX_SESSIONS)", "(4028, SESSION_COST_CAP)"]) {
+      assert.equal(bandConsoleStatements(src, tag).length, 1,
+        `${name}: '${tag}' is not printed from exactly one census site — refusals stay countable and un-forked (ART-H31)`);
+    }
+  }
+});
+
+test("both proxies answer every formerly silent refusal with one shared census line (ART-H31)", async () => {
+  const OK_ORIGIN = "https://awktavian.github.io";
+  const EVIL_ORIGIN = "https://evil.example";
+
+  // ── 4003 origin refuse: byte-identical census lines across the pair ──
+  const sv3 = loadProxy("realtime-proxy/server.js", { env: { ...BASE_ENV, ALLOWED_ORIGINS: OK_ORIGIN } });
+  const sv3c = sv3.connect({ headers: { origin: EVIL_ORIGIN } }).client;
+  assert.equal(sv3.logs.warn.length, 1, "a refused relay origin printed something other than exactly one census line");
+  const sv3Line = sv3.logs.warn[0];
+  assert.equal(sv3Line, `[reject] 203.0.113.7 (${EVIL_ORIGIN}) origin not allowed (4003, ALLOWED_ORIGINS)`,
+    "the relay's 4003 census line moved off the shared format — re-read both files (ART-H31)");
+  assert.equal(sv3c.closed?.code, 4003);
+  assert.equal(sv3c.closed?.reason, "Origin not allowed");
+  assert.ok(!sv3.logs.log.some((l) => l.includes("Client connected")),
+    "a census-counted refusal must never also count as an admission");
+  assert.equal(sv3.request({ url: "/stats" }).json.active.length, 0);
+
+  const cl3 = loadProxy("realtime-proxy/claude-proxy.js", { env: { ...CLAUDE_ENV, ALLOWED_ORIGINS: OK_ORIGIN } });
+  const cl3c = cl3.connect({ headers: { origin: EVIL_ORIGIN } }).client;
+  assert.equal(cl3.logs.warn.length, 1, "a refused director origin printed something other than exactly one census line");
+  assert.equal(cl3.logs.warn[0], sv3Line,
+    "the same refusal (same ip, same Origin) reads DIFFERENTLY across the pair — decision B made it one grep format");
+  assert.equal(cl3c.closed?.code, 4003);
+  assert.equal(cl3c.closed?.reason, "Origin not allowed");
+  assert.ok(!cl3.logs.log.some((l) => l.includes("Client connected")));
+  assert.equal(cl3.request({ url: "/health" }).json.sessions, 0);
+
+  // ── 4029 capacity refuse: the shared capacity read is honest pre-add in both ──
+  const sv29 = loadProxy("realtime-proxy/server.js", { env: { ...BASE_ENV, MAX_SESSIONS: "1" } });
+  const sv29a = sv29.connect().client;
+  const sv29b = sv29.connect().client;
+  assert.equal(sv29a.closed, null, "precondition: the first relay session is admitted");
+  assert.equal(sv29b.closed?.code, 4029);
+  assert.equal(sv29b.closed?.reason, "Server at capacity (1 sessions)",
+    "the relay's WIRE reason stays relay's — the client named a server (ART-H31 pin)");
+  assert.equal(sv29.logs.warn.length, 1);
+  const sv29Line = sv29.logs.warn[0];
+  assert.equal(sv29Line, `[reject] 203.0.113.7 (${OK_ORIGIN}) at capacity 1/1 (4029, MAX_SESSIONS)`,
+    "the relay's 4029 census line moved off the shared format — the (n/limit) reads the door check, never the accept line (ART-H31)");
+  assert.equal(sv29.logs.log.filter((l) => l.includes("Client connected")).length, 1);
+
+  const cl29 = loadProxy("realtime-proxy/claude-proxy.js", { env: { ...CLAUDE_ENV, MAX_SESSIONS: "1" } });
+  const cl29a = cl29.connect().client;
+  const cl29b = cl29.connect().client;
+  assert.equal(cl29a.closed, null, "precondition: the first director session is admitted");
+  assert.equal(cl29b.closed?.code, 4029);
+  assert.equal(cl29b.closed?.reason, "Director at capacity (1 sessions)",
+    "the director's WIRE reason stays director's — the client named a director (ART-H31 pin)");
+  assert.equal(cl29.logs.warn.length, 1);
+  assert.equal(cl29.logs.warn[0], sv29Line,
+    "the same capacity refusal reads DIFFERENTLY across the pair — the census line is one format; the H30 inclusion asymmetry does not reach this door (both check size before the ledger add)");
+
+  // ── 4028 cost-cap cut: session-keyed census beside the H28 summary ──
+  const sv28 = loadProxy("realtime-proxy/server.js");
+  const { client: sv28c, upstream: sv28u } = sv28.connect();
+  sv28u.fire("message", Buffer.from(JSON.stringify({
+    type: "response.done",
+    response: { usage: { input_tokens: 1_000_000, input_token_details: { text_tokens: 1_000_000 } } } }),
+  ), false); // 1M textIn @ $4/1M = 400¢ ≥ 200¢ default cap — cut
+  assert.equal(sv28.logs.warn.length, 1, "the cap cut printed something other than exactly one census line");
+  const sv28Line = sv28.logs.warn[0];
+  assert.equal(sv28Line, "[reject] s-1 cost limit reached (4028, SESSION_COST_CAP)",
+    "the relay's 4028 census line moved off the shared format (ART-H31)");
+  assert.equal(sv28c.closed?.code, 4028);
+  assert.equal(sv28c.closed?.reason, "Session cost limit reached");
+  assert.ok(sv28c.sent.some((s) => s.includes("proxy.session.cost_limit")),
+    "the client-facing cost_limit frame stays — the census line supplements it, it does not replace the protocol");
+  assert.equal(sv28.logs.log.filter((l) => l.includes("Session ended")).length, 1,
+    "the cut session still prints its H28 summary — census and spend record are separate legs");
+
+  const cl28 = loadProxy("realtime-proxy/claude-proxy.js", {
+    env: { ...CLAUDE_ENV, SESSION_COST_CAP: "1" },
+    turnUsage: { input_tokens: 100_000, output_tokens: 10_000 }, // 45¢ ≥ 1¢ cap
+    beatJson: BEAT_JSON,
+  });
+  const { client: cl28c } = cl28.connect();
+  cl28c.fire("message", Buffer.from(SCENE_TICK(1)), false);
+  await flush();
+  assert.equal(cl28.logs.warn.length, 0, "the crossing beat completes silently under the census — the cut is the next tick's door");
+  cl28c.fire("message", Buffer.from(SCENE_TICK(2)), false);
+  await flush();
+  assert.equal(cl28.logs.warn.length, 1, "the director's cap cut printed something other than exactly one census line");
+  const cl28Line = cl28.logs.warn[0];
+  assert.equal(cl28Line, "[reject] d-1 cost limit reached (4028, SESSION_COST_CAP)",
+    "the director's 4028 census line moved off the shared format (ART-H31)");
+  assert.equal(cl28c.closed?.code, 4028);
+  assert.equal(cl28Line.replace("[reject] d-1", "[reject] s-1"), sv28Line,
+    "the same cap cut reads differently across the pair modulo the session id — one format");
+  cl28c.fire("close");
+  assert.equal(cl28.logs.log.filter((l) => l.includes("Session ended")).length, 1,
+    "the cut director row still lands its H28 summary once (H29 guard intact)");
+
+  // ── the pre-existing refusal line, captured end to end (relay-only) ──
+  const sv44 = loadProxy("realtime-proxy/server.js");
+  const sv44c = sv44.connect({ url: "/?project=robo-skip" }).client;
+  assert.equal(sv44.logs.warn.length, 1);
+  assert.equal(sv44.logs.warn[0], `[reject] 203.0.113.7 (${OK_ORIGIN}) omitted required query param(s): colony`,
+    "the relay's protocol-param refusal is the pair's original census line — pinned unchanged by ART-H31 (its door is protocol, not an env knob)");
+  assert.equal(sv44c.closed?.code, 4400);
+  assert.equal(sv44c.closed?.reason, "Missing required query parameter(s): colony");
+  assert.ok(!sv44.logs.log.some((l) => l.includes("Client connected")));
+
+  // ── frame rejects and transport errors: the pinned per-file shapes, printed ──
+  const svOS = loadProxy("realtime-proxy/server.js");
+  const svOSC = svOS.connect().client;
+  svOSC.fire("message", Buffer.from("x".repeat(1_000_000)), false);
+  assert.equal(svOS.logs.warn.length, 1);
+  assert.equal(svOS.logs.warn[0], "[s-1] Client frame rejected (oversize)",
+    "the relay's client-reject line is session-keyed — the qualifier names WHICH socket (ART-H31 pin)");
+  assert.equal(svOSC.closed?.code, 4413);
+  assert.equal(svOSC.closed?.reason, "Frame too large");
+
+  const clOS = loadProxy("realtime-proxy/claude-proxy.js", { env: CLAUDE_ENV });
+  const clOSC = clOS.connect().client;
+  const fat = JSON.stringify({ type: "scene_tick", tick_number: 1, events: Array.from({ length: 20000 }, (_, i) => ({ name: `e${i}`, detail: "d".repeat(50) })) });
+  clOSC.fire("message", Buffer.from(fat), false);
+  assert.equal(clOS.logs.warn.length, 1);
+  assert.equal(clOS.logs.warn[0], "[claude-proxy] Frame rejected (oversize)",
+    "the director's reject line carries the process prefix and the bare noun — one inbound socket needs no qualifier (ART-H31 pin)");
+  assert.equal(clOSC.closed?.code, 4413);
+  assert.equal(clOSC.closed?.reason, "Malformed director frame");
+
+  const svE = loadProxy("realtime-proxy/server.js");
+  const svEc = svE.connect().client;
+  svEc.fire("error", new Error("kaboom"));
+  assert.equal(svE.logs.error.length, 1);
+  assert.equal(svE.logs.error[0], "[s-1] Client error: kaboom",
+    "the relay's transport-error noun is 'Client error:', session-keyed (ART-H31 pinned difference — unifying is a decision, not drift)");
+  assert.equal(svE.logs.log.filter((l) => l.includes("Session ended")).length, 1);
+
+  const clE = loadProxy("realtime-proxy/claude-proxy.js", { env: CLAUDE_ENV });
+  const clEc = clE.connect().client;
+  clEc.fire("error", new Error("kaboom"));
+  assert.equal(clE.logs.error.length, 1);
+  assert.equal(clE.logs.error[0], "[claude-proxy] Socket error: kaboom",
+    "the director's transport-error noun is 'Socket error:', process-prefixed and unkeyed — its spend pairing is the [d-N] Session ended line beside it (ART-H31 pinned difference)");
+  assert.equal(clE.logs.log.filter((l) => l.includes("Session ended")).length, 1,
+    "the one-shot guard still prints the error-path spend once (H28 contract)");
+
+  // ── the relay-only upstream band, printed once each (director has none) ──
+  const svU = loadProxy("realtime-proxy/server.js");
+  const { client: svUc, upstream: svUu } = svU.connect();
+  svUu.fire("error", new Error("up boom"));
+  assert.equal(svU.logs.error.length, 1);
+  assert.equal(svU.logs.error[0], "[s-1] Upstream error: up boom");
+  assert.equal(svUc.closed?.code, 4502, "an upstream error still ends the session at the pinned relay code");
+  const svU2 = loadProxy("realtime-proxy/server.js");
+  const { client: svU2c, upstream: svU2u } = svU2.connect();
+  svU2u.fire("close", 1006, Buffer.from("gone"));
+  assert.ok(svU2.logs.log.some((l) => l === "[s-1] Upstream closed: 1006 gone"),
+    "the relay-only upstream close line keeps its pinned shape (ART-H31)");
+  assert.equal(svU2c.closed?.code, 4500);
+});
