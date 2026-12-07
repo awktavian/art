@@ -1063,3 +1063,113 @@ test("claude-proxy.js builds the /health body from server.js's four fields, in o
   assert.deepEqual(clKeys, svKeys,
     "claude-proxy's /health body must carry server.js's fields in server.js's order — the unified dashboard probe keys off this");
 });
+
+// ------------------------------------------- disconnect cost summary (ART-H28)
+//
+// H26 recorded and H27 left standing: server.js's cleanup path prints an
+// end-of-session cost summary, claude-proxy's close path printed only the
+// ledger size. /stats covers the census while a session is live; the row drops
+// at the transport close event on both proxies, so the director's spend died
+// with the socket. These legs mirror THAT line — the shape is read off
+// server.js's own cleanup, nothing invented:
+//   [s-N] Session ended — <duration>s, <in>↑ <out>↓, <cents>¢ metered over <n> response(s)
+//   ... or, on an unbilled session: nothing billed (<provider reason>)
+
+test("claude-proxy: the disconnect log carries server.js's metered cost summary, not just ledger size (red-first before ART-H28)", async () => {
+  // Reference run: server.js's OWN cleanup, driven end to end under the same
+  // harness — billed response.done under the default cap, then client close.
+  const sv = loadProxy("realtime-proxy/server.js");
+  const { client: svClient, upstream: svUpstream } = sv.connect();
+  svUpstream.fire("message", Buffer.from(JSON.stringify({
+    type: "response.done",
+    response: { usage: { input_tokens: 100_000, input_token_details: { text_tokens: 100_000 } } } }),
+  ), false); // 100k textIn @ $4/1M = 40¢ < 200¢ cap — no cut
+  svClient.fire("close");
+  const svLines = sv.logs.log.filter((l) => l.includes("Session ended"));
+  assert.equal(svLines.length, 1,
+    "server.js's cleanup no longer prints a Session ended summary — re-read THAT file and mirror its new line, do not fork the fence");
+
+  // Director run: one completed 2.7¢ beat, then the transport close drops the
+  // /stats row — stdout must still carry what the session cost.
+  const cl = loadProxy("realtime-proxy/claude-proxy.js", {
+    env: CLAUDE_ENV,
+    turnUsage: { input_tokens: 5_000, output_tokens: 800 }, // 2.7¢ metered
+    beatJson: BEAT_JSON,
+  });
+  const { client: clClient } = cl.connect();
+  clClient.fire("message", Buffer.from(SCENE_TICK(1)), false);
+  await flush();
+  assert.equal(clClient.closed, null, "precondition: the beat session must reach the close path open");
+  clClient.fire("close");
+
+  const clLines = cl.logs.log.filter((l) => l.includes("Session ended"));
+  assert.equal(clLines.length, 1,
+    "claude-proxy's close path drops no end-of-session cost summary — spend lives only in the /stats row the same event deletes");
+  assert.ok(cl.logs.log.some((l) => l.includes("Client disconnected")),
+    "the ledger-size line stays too — ART-H28 mirrors the summary, it does not replace the capacity read");
+
+  // One grep format across both proxies (s-N and d-N ids aside):
+  const SUMMARY = /^\[[sd]-\d+\] Session ended — \d+s, \d+↑ \d+↓, .+ metered over \d+ response\(s\)$|^\[[sd]-\d+\] Session ended — \d+s, \d+↑ \d+↓, nothing billed \(.+\)$/;
+  const COST = /, (\d+\.\d{2})¢ metered over (\d+) response\(s\)$/;
+  assert.match(svLines[0], SUMMARY, "server.js's own summary moved off the pinned skeleton — re-read server.js, do not fork the fence");
+  assert.match(clLines[0], SUMMARY,
+    "the director's disconnect line is not server.js's format — operators must grep one shape across both proxies");
+
+  const svCost = svLines[0].match(COST);
+  const clCost = clLines[0].match(COST);
+  assert.ok(svCost, "server.js metered branch drifted — fence re-reads server.js, it does not bend to the diff");
+  assert.ok(clCost, "claude-proxy's summary does not print metered cents over billed-response counts like server.js");
+  assert.equal(clCost[1], "2.70", "the summary must print this session's metered cents (one 2.7¢ beat)");
+  assert.equal(clCost[2], "1", "one billed response");
+  assert.equal(svCost[1], "40.00", "server.js reads its own 40¢ metered session — the reference line proves the shape");
+  assert.match(clLines[0], /, 1↑ \d+↓, /, "the director summary counts frames like server.js rows: one admitted tick in");
+
+  // Unbilled sessions: same skeleton, the nothing-billed branch — a zero that
+  // says 'nothing charged yet', never 'measured as free'.
+  const clU = loadProxy("realtime-proxy/claude-proxy.js", { env: CLAUDE_ENV });
+  const u = clU.connect();
+  u.client.fire("close");
+  const uLine = clU.logs.log.filter((l) => l.includes("Session ended"));
+  assert.equal(uLine.length, 1, "unbilled director disconnect also prints its summary");
+  assert.match(uLine[0], /^\[d-\d+\] Session ended — \d+s, \d+↑ \d+↓, nothing billed \(.+\)$/,
+    "the director's unbilled branch must be server.js's branch shape");
+});
+
+test("both cleanup paths print one pinned Session ended summary shape (standing fence, ART-H28)", () => {
+  // Source-level: the behavioral leg above proves the lines; this fence keeps
+  // them one format when someone edits either file — the template is compared
+  // with its expressions normalized away, so identical shape means identical
+  // shape, not two regexes that happened to pass.
+  const summaryShape = (src, name) => {
+    const m = src.match(/console\.log\(`(\[[^`]*Session ended[^`]*)`\);/);
+    assert.ok(m, `${name} prints no single-line Session ended summary — the cross-proxy grep format has no source here`);
+    return m[1].replace(/\$\{[^}]*\}/g, "${}");
+  };
+  const svSrc = readFileSync(join(PROXY_DIR, "server.js"), "utf8");
+  const clSrc = readFileSync(join(PROXY_DIR, "claude-proxy.js"), "utf8");
+  const PINNED = "[${}] Session ended — ${}s, ${}↑ ${}↓, ${}";
+  const svShape = summaryShape(svSrc, "server.js");
+  assert.equal(svShape, PINNED,
+    "server.js's summary shape moved — mirror its NEW shape in claude-proxy in the SAME commit, do not fork the fence");
+  assert.equal(summaryShape(clSrc, "claude-proxy.js"), svShape,
+    "claude-proxy's disconnect summary template is not server.js's — one grep format across both proxies");
+
+  // The cost branch fields, per file, read from that file's own meter:
+  for (const [name, src] of [["server.js", svSrc], ["claude-proxy.js", clSrc]]) {
+    assert.match(src, /meter\.metered\b\s*\?/, `${name}: the summary branch does not read the shared meter's metered flag`);
+    assert.match(src, /\(Math\.round\([\w.]+\.cents \* 100\) \/ 100\)\.toFixed\(2\)\}¢ metered over \$\{[\w.]+\.responses\} response\(s\)/,
+      `${name}: metered branch drifted from '<2dp cents>¢ metered over <n> response(s)'`);
+    assert.match(src, /: 'nothing billed \(/, `${name}: the nothing-billed fallback branch is gone`);
+    assert.match(src, /Math\.round\(\(Date\.now\(\) - [\w.]+\.created\) \/ 1000\)/,
+      `${name}: summary duration is no longer seconds from the session's created stamp`);
+  }
+  // Richer-than-asked fields stay out: the line carries duration, frame counts,
+  // cents and response counts — nothing the server.js line does not print.
+  const clTpl = clSrc.match(/console\.log\(`(\[[^`]*Session ended[^`]*)`\);/)[1];
+  assert.equal((clTpl.match(/\$\{/g) || []).length, 5,
+    "claude-proxy's summary invented or dropped a field — server.js's line interpolates exactly five expressions");
+  // One summary per session: every ledger-drop path funnels through the guard,
+  // so an error→close double event cannot print the spend twice (or zero).
+  assert.ok(clSrc.includes("if (wasLedgered)"),
+    "claude-proxy prints its summary without a one-shot ledger guard");
+});
