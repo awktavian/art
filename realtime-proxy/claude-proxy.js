@@ -53,7 +53,15 @@
  * cost-cap (4028) doors each print one shared refusal census line —
  * '[reject] <who> <reason> (<code>, <knob>)' — byte-identical across the
  * pair for the same socket, so stdout answers refused and cap-cut sessions
- * as well as admitted ones.
+ * as well as admitted ones. Since ART-H32 the rate door joins the census —
+ * '[reject] <id> rate limited (retry <N>ms, RATE_TOKENS_PER_SEC)', at most
+ * once per refill window per session (the retry_after_ms quantum the refused
+ * frame itself carries) so per-frame refusals cannot flood stdout — while the
+ * disallowed-Origin HTTP 403 is a deliberate silence, pinned by the ART-H32
+ * fence: a per-request probe band has no fair O(1) throttle (per-connection
+ * IS unthrottled; a keyed throttle grows unbounded state on attacker-chosen
+ * keys), and the byte-pinned 403 body already names the refusal to its
+ * caller.
  */
 
 import { createServer } from 'http';
@@ -330,6 +338,9 @@ wss.on('connection', (ws, req) => {
   // Door 3 — per-session token bucket, minted from the shared proxy-guards
   // TokenBucket (server.js RATE_TOKENS_PER_SEC / RATE_BUCKET_MAX budget).
   const bucket = new TokenBucket(RATE_TOKENS_PER_SEC, RATE_BUCKET_MAX);
+  // ART-H32: per-session census throttle for the rate door below — closure
+  // state beside the bucket, never global, mirroring server.js.
+  let rateRejectPrintedAt = 0;
 
   // ART-H25 cost meter — the fourth door server.js already carries. The trio
   // bounds WHERE ticks originate, HOW MANY sessions, HOW FAST; this bounds WHAT
@@ -425,11 +436,24 @@ wss.on('connection', (ws, req) => {
     // answers on the error channel (scene-director.js reschedules its loop there,
     // never on a silent drop) and does NOT enqueue: the fan-out stops here.
     if (!bucket.consume()) {
+      const retryAfterMs = Math.ceil(1000 / RATE_TOKENS_PER_SEC);
       send({
         type: 'error',
         message: 'rate limited — director tick budget exhausted',
-        retry_after_ms: Math.ceil(1000 / RATE_TOKENS_PER_SEC),
+        retry_after_ms: retryAfterMs,
       });
+      // ART-H32: the rate refusal joins the [reject] census on both proxies
+      // (H31 rec 1), byte-identical to server.js modulo the session id, and
+      // throttled the same way: at most once per refill window — the
+      // retry_after_ms quantum this frame itself carries — so a chatty client
+      // cannot flood stdout. The error-channel answer is unchanged.
+      const now = Date.now();
+      if (now - rateRejectPrintedAt >= retryAfterMs) {
+        console.warn(
+          `[reject] ${sessionId} rate limited (retry ${retryAfterMs}ms, RATE_TOKENS_PER_SEC)`
+        );
+        rateRejectPrintedAt = now;
+      }
       return;
     }
 

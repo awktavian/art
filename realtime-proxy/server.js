@@ -10,6 +10,14 @@
  *   - Health / stats HTTP endpoint
  *   - CORS-safe upgrade handling
  *   - Graceful shutdown
+ *   - Refusal census on stdout (ART-H31): every session-scoped refusal prints
+ *     one shared '[reject] <who> <reason> (<code>, <knob>)' line. ART-H32: the
+ *     rate door joins it — '[reject] <id> rate limited (retry <N>ms,
+ *     RATE_TOKENS_PER_SEC)' — printed at most once per refill window per
+ *     session, so a chatty client cannot flood stdout; the disallowed-Origin
+ *     HTTP 403 stays deliberately silent (a probe has no per-client state to
+ *     throttle fairly, and the pinned 403 body is the refusal's record —
+ *     ART-H32 fence).
  *
  * Environment:
  *   OPENAI_API_KEY       — required
@@ -252,6 +260,10 @@ wss.on('connection', (clientWs, req) => {
 
   const sessionId = `s-${++sessionCounter}`;
   const bucket = new TokenBucket(RATE_TOKENS_PER_SEC, RATE_BUCKET_MAX);
+  // ART-H32: per-session census throttle for the rate door below. The state
+  // lives in this closure beside the bucket — never global — so one abusive
+  // client cannot silence another session's refusals.
+  let rateRejectPrintedAt = 0;
   const meter = new CostMeter(PRICES);
 
   console.log(
@@ -372,10 +384,24 @@ wss.on('connection', (clientWs, req) => {
 
     // Rate limit check
     if (!bucket.consume()) {
+      const retryAfterMs = Math.ceil(1000 / RATE_TOKENS_PER_SEC);
       clientWs.send(JSON.stringify({
         type: 'proxy.rate_limited',
-        retry_after_ms: Math.ceil(1000 / RATE_TOKENS_PER_SEC),
+        retry_after_ms: retryAfterMs,
       }));
+      // ART-H32: the rate refusal joins the [reject] census — the last silent
+      // band in the pair (H31 rec 1). It is the one census event that repeats
+      // per FRAME, so it prints at most once per refill window: the window IS
+      // the retry_after_ms quantity handed to the client, the bucket's own
+      // refill quantum. The wire answer is unchanged — the census supplements
+      // the protocol, it does not replace it.
+      const now = Date.now();
+      if (now - rateRejectPrintedAt >= retryAfterMs) {
+        console.warn(
+          `[reject] ${sessionId} rate limited (retry ${retryAfterMs}ms, RATE_TOKENS_PER_SEC)`
+        );
+        rateRejectPrintedAt = now;
+      }
       return;
     }
 

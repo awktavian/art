@@ -214,7 +214,19 @@ line at the door — `[reject] <who> <reason> (<code>, <knob>)` — so
 cost-cap cuts on both proxies, naming the knob (`ALLOWED_ORIGINS` /
 `MAX_SESSIONS` / `SESSION_COST_CAP`) an operator would turn; the relay's
 pre-existing 4400 query-param refusal line stays untouched (its door is the
-protocol, not an env knob). The `project` and `colony` query
+protocol, not an env knob). Since ART-H32 the **rate door** joins that census:
+a refused frame or tick prints `[reject] <id> rate limited (retry <N>ms,
+RATE_TOKENS_PER_SEC)`, at most once per refill window per session — the window
+is the very `retry_after_ms` quantum the refused frame carries, and the
+throttle state is a closure local beside each bucket, never global, so one
+abusive client cannot silence another's refusals and a chatty client cannot
+flood stdout. The HTTP disallowed-Origin **403** stays a deliberate silence:
+a per-request probe band has no fair O(1) throttle (per-connection IS
+unthrottled; a keyed throttle grows unbounded state on attacker-chosen keys)
+and the byte-pinned 403 body already names the refusal to its caller (H26/H27
+bodies untouched). Both decisions are mechanically pinned — the rate line, its
+guard and the silent 403 block in the ART-H32 clause of the same H31 fence,
+with the flood bound proven by execution. The `project` and `colony` query
 params are required — a connection missing either is closed with 4400.
 
 **Shared libraries** (lib/):
