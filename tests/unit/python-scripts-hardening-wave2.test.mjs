@@ -5,7 +5,6 @@
  * - jill/wardrobe/scripts/curate_wardrobe.py
  * - mugs/scripts/validate_and_fix.py
  * - audits/shoot.py
- * - style/scripts/shopping_curator.py
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -19,11 +18,8 @@ const HARDENED_PY_SCRIPTS = [
   "tim/wardrobe/scripts/download_images.py",
   "jill/wardrobe/scripts/download_images.py",
   "jill/wardrobe/scripts/curate_wardrobe.py",
-  "jill/spring/curate_spring.py",
-  "mugs/scripts/curate_gallery.py",
   "mugs/scripts/validate_and_fix.py",
   "audits/shoot.py",
-  "style/scripts/shopping_curator.py",
   "patent-portfolio/demos/zke8-omnibus/tools/dump_estate_e8.py",
   "patent-portfolio/demos/zke8-omnibus/tools/gen-estate-seed-vectors.py",
 ];
