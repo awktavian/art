@@ -152,9 +152,24 @@ test("parseClaudeProxyConfig validates required env and port bounds", () => {
   const valid = parseClaudeProxyConfig({
     ANTHROPIC_API_KEY: "sk-ant-test",
     CLAUDE_DIRECTOR_MODEL: "claude-opus-5-5",
+    // ART-H25: the director's prices join the required set — the same
+    // no-default env-price pattern as the OpenAI relay above.
+    CLAUDE_PRICE_TEXT_IN_PER_MTOK: "3",
+    CLAUDE_PRICE_TEXT_OUT_PER_MTOK: "15",
   });
   assert.equal(valid.ok, true);
   assert.equal(valid.config.port, 8767);
+
+  const noPrices = parseClaudeProxyConfig({
+    ANTHROPIC_API_KEY: "sk-ant-test",
+    CLAUDE_DIRECTOR_MODEL: "claude-opus-5-5",
+  });
+  assert.equal(noPrices.ok, false, "claude-proxy must not boot on an unmetered cap");
+  assert.ok(
+    noPrices.missing.some((e) => e.startsWith("CLAUDE_PRICE_TEXT_IN_PER_MTOK")) &&
+      noPrices.missing.some((e) => e.startsWith("CLAUDE_PRICE_TEXT_OUT_PER_MTOK")),
+    "missing director prices must name themselves, like REALTIME_PRICE_*",
+  );
 });
 
 test("createDirectorSession preserves strict user/assistant alternation across API errors, bad JSON, and history eviction", async () => {

@@ -14,6 +14,38 @@ export const PRICE_ENV = Object.freeze({
   audioOut: 'REALTIME_PRICE_AUDIO_OUT_PER_MTOK',
 });
 
+// ART-H25: the director prices, on the same env-price pattern. The Anthropic
+// Messages surface is text — input_tokens/output_tokens, no audio modality —
+// so there are two knobs, not four; audio legs meter at 0 because the stream
+// never reports any. Prices are per-provider facts (a Sonnet token is not a
+// gpt-realtime token); the BUDGETS (MAX_SESSIONS, RATE_*, SESSION_COST_CAP,
+// ALLOWED_ORIGINS) stay one shared knob across both proxies (H24 rec 2).
+export const CLAUDE_PRICE_ENV = Object.freeze({
+  textIn: 'CLAUDE_PRICE_TEXT_IN_PER_MTOK',
+  textOut: 'CLAUDE_PRICE_TEXT_OUT_PER_MTOK',
+});
+
+/**
+ * Read a *_PER_MTOK price table from env. Every entry is required — a missing
+ * or junk price names itself in `missing` and the proxy refuses to start: a
+ * cap enforced on an invented or zeroed number caps nothing (the H22 lesson,
+ * applied to prices). Same rule, one parser, both proxies.
+ */
+function parsePrices(env, priceEnv, missing, modelLabel) {
+  const prices = {};
+  for (const [key, envName] of Object.entries(priceEnv)) {
+    const raw = env?.[envName];
+    const trimmed = typeof raw === 'string' ? raw.trim() : '';
+    const value = Number(trimmed);
+    if (raw === undefined || trimmed === '' || !Number.isFinite(value) || value < 0) {
+      missing.push(`${envName} (USD per 1M tokens for ${modelLabel})`);
+      continue;
+    }
+    prices[key] = value;
+  }
+  return prices;
+}
+
 export function parsePositiveIntEnv(env, name, fallback, { max = Number.MAX_SAFE_INTEGER } = {}) {
   const raw = env?.[name];
   if (raw === undefined || raw === '') return { ok: true, value: fallback };
@@ -56,17 +88,7 @@ export function parseProxyConfig(env = process.env) {
     );
   }
 
-  const prices = {};
-  for (const [key, envName] of Object.entries(PRICE_ENV)) {
-    const raw = env?.[envName];
-    const trimmed = typeof raw === 'string' ? raw.trim() : '';
-    const value = Number(trimmed);
-    if (raw === undefined || trimmed === '' || !Number.isFinite(value) || value < 0) {
-      missing.push(`${envName} (USD per 1M tokens for ${model || 'REALTIME_MODEL'})`);
-      continue;
-    }
-    prices[key] = value;
-  }
+  const prices = parsePrices(env, PRICE_ENV, missing, model || 'REALTIME_MODEL');
 
   const port = parsePositiveIntEnv(env, 'PROXY_PORT', 8766, { max: 65535 });
   const maxSessions = parsePositiveIntEnv(env, 'MAX_SESSIONS', 5);
@@ -123,12 +145,18 @@ export function parseClaudeProxyConfig(env = process.env) {
   const maxSessions = parsePositiveIntEnv(env, 'MAX_SESSIONS', 5);
   const rateTokensPerSec = parsePositiveIntEnv(env, 'RATE_TOKENS_PER_SEC', 10);
   const rateBucketMax = parsePositiveIntEnv(env, 'RATE_BUCKET_MAX', 30);
+  // ART-H25 cost cap, on the SAME knob name and default as server.js — one
+  // operator budget governs both proxies (H24 rec 2). The prices are required
+  // (see CLAUDE_PRICE_ENV): the trio bounds where/how many/how fast a director
+  // session fans out; only metered cents say what it SPENDS before 4028 cuts it.
+  const sessionCostCap = parsePositiveIntEnv(env, 'SESSION_COST_CAP', 200);
 
   if (!apiKey) missing.push('ANTHROPIC_API_KEY');
   if (!model) {
     missing.push('CLAUDE_DIRECTOR_MODEL (exact Anthropic model id, e.g. from the Anthropic models API)');
   }
-  for (const check of [port, maxFrameBytes, maxSessions, rateTokensPerSec, rateBucketMax]) {
+  const claudePrices = parsePrices(env, CLAUDE_PRICE_ENV, missing, model || 'CLAUDE_DIRECTOR_MODEL');
+  for (const check of [port, maxFrameBytes, maxSessions, rateTokensPerSec, rateBucketMax, sessionCostCap]) {
     if (!check.ok) missing.push(check.error);
   }
 
@@ -146,6 +174,15 @@ export function parseClaudeProxyConfig(env = process.env) {
       maxSessions: maxSessions.value,
       rateTokensPerSec: rateTokensPerSec.value,
       rateBucketMax: rateBucketMax.value,
+      sessionCostCap: sessionCostCap.value,
+      // CostMeter-shaped table; the director stream has no audio modality, so
+      // those legs exist at 0 to keep ONE meter module, not to price anything.
+      prices: Object.freeze({
+        textIn: claudePrices.textIn,
+        textOut: claudePrices.textOut,
+        audioIn: 0,
+        audioOut: 0,
+      }),
       allowedOrigins: parseAllowedOrigins(env?.ALLOWED_ORIGINS),
     },
   };

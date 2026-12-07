@@ -13,12 +13,22 @@
  * Environment:
  *   ANTHROPIC_API_KEY    — required
  *   CLAUDE_DIRECTOR_MODEL — required; the exact Anthropic model id to direct with
+ *   CLAUDE_PRICE_TEXT_IN_PER_MTOK  — required; USD per 1M input tokens for that
+ *   CLAUDE_PRICE_TEXT_OUT_PER_MTOK — required; ...output tokens. Same
+ *                          no-default env-price pattern as server.js's
+ *                          REALTIME_PRICE_*: a price invented in code silently
+ *                          mis-meters the cap, and a zeroed one enforces 0¢
+ *                          forever. The Messages surface is text-only.
  *   CLAUDE_PROXY_PORT    — default 8767
  *   MAX_FRAME_BYTES      — per-frame door + transport maxPayload for inbound
  *                          scene_tick frames (default 262144; hard max 8388608)
  *   MAX_SESSIONS         — concurrent director sessions (default 5; ART-H24)
  *   RATE_TOKENS_PER_SEC  — tick rate per session (default 10; ART-H24)
  *   RATE_BUCKET_MAX      — burst per session (default 30; ART-H24)
+ *   SESSION_COST_CAP     — cents per director session (default 200; ART-H25,
+ *                          the SAME knob server.js reads — one operator budget
+ *                          governs both proxies). A session that reaches it on
+ *                          metered usage is cut close 4028 at its next tick.
  *   ALLOWED_ORIGINS      — comma-separated origins (default: all; ART-H24).
  *                          Same budget as server.js: each proxy caps its own
  *                          fan-out to its own paid sink.
@@ -27,6 +37,7 @@
 import { createServer } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
 import Anthropic from '@anthropic-ai/sdk';
+import { CostMeter } from './cost-meter.js';
 import {
   TokenBucket,
   createDirectorSession,
@@ -59,6 +70,8 @@ const {
   maxSessions: MAX_SESSIONS,
   rateTokensPerSec: RATE_TOKENS_PER_SEC,
   rateBucketMax: RATE_BUCKET_MAX,
+  sessionCostCap: SESSION_COST_CAP,
+  prices: PRICES,
   allowedOrigins: ALLOWED_ORIGINS,
 } = parsedConfig.config;
 
@@ -202,6 +215,15 @@ wss.on('connection', (ws, req) => {
   // TokenBucket (server.js RATE_TOKENS_PER_SEC / RATE_BUCKET_MAX budget).
   const bucket = new TokenBucket(RATE_TOKENS_PER_SEC, RATE_BUCKET_MAX);
 
+  // ART-H25 cost meter — the fourth door server.js already carries. The trio
+  // bounds WHERE ticks originate, HOW MANY sessions, HOW FAST; this bounds WHAT
+  // A SESSION SPENDS. Every completed turn's usage block (input_tokens /
+  // output_tokens, reported by Anthropic itself on the stream's final message)
+  // flows through the shared CostMeter at operator-set CLAUDE_PRICE_* cents —
+  // the same module server.js bills OpenAI usage with, no parallel mechanism,
+  // nothing estimated.
+  const meter = new CostMeter(PRICES);
+
   console.log(`[claude-proxy] Client connected (${sessions.size}/${MAX_SESSIONS})`);
 
   const session = createDirectorSession({
@@ -226,7 +248,11 @@ wss.on('connection', (ws, req) => {
       stream.on('text', (text) => {
         fullResponse += text;
       });
-      await stream.finalMessage();
+      const finalMessage = await stream.finalMessage();
+      // Meter the turn from what the API says it billed — never from an
+      // estimate. An aborted or unfinished stream reports no usage, and
+      // recordUsage fails closed on that rather than charging a default.
+      meter.recordUsage(finalMessage?.usage ?? null);
       return fullResponse;
     },
   });
@@ -239,6 +265,23 @@ wss.on('connection', (ws, req) => {
     if (!frame.adopt) {
       console.warn(`[claude-proxy] Frame rejected (${frame.violation})`);
       ws.close(frame.violation === 'oversize' ? 4413 : 4400, 'Malformed director frame');
+      return;
+    }
+
+    // ART-H25 cost door — before the rate bucket and before any tick enqueues.
+    // A session already at its metered cap is cut, not throttled: spending rate
+    // tokens to queue more paid turns on a doomed session is the spend the door
+    // exists to stop. The refusal answers on the error channel (scene-director.js
+    // surfaces it and stops its loop when the 4028 close lands), then closes.
+    if (meter.cents >= SESSION_COST_CAP) {
+      safeWsSend(ws, {
+        type: 'error',
+        message: 'session cost limit reached — director capped',
+        cost_cents: Math.round(meter.cents * 100) / 100,
+        limit_cents: SESSION_COST_CAP,
+        metered_responses: meter.responses,
+      });
+      ws.close(4028, 'Session cost limit reached');
       return;
     }
 
@@ -298,6 +341,9 @@ process.on('SIGTERM', shutdown);
 httpServer.listen(PORT, () => {
   console.log(`Claude Scene Director Proxy listening on :${PORT}`);
   console.log(`  Model: ${MODEL}`);
+  console.log(`  Prices (USD/1M tok): text in ${PRICES.textIn} / out ${PRICES.textOut}`);
+  console.log(`  Cost cap: ${SESSION_COST_CAP}¢/session (metered from Anthropic usage, close 4028)`);
+  console.log(`  Max sessions: ${MAX_SESSIONS} · rate ${RATE_TOKENS_PER_SEC}/s (burst ${RATE_BUCKET_MAX})`);
   console.log(`  Health: http://localhost:${PORT}/health`);
   console.log(`  Connect via WebSocket for scene direction`);
 });
