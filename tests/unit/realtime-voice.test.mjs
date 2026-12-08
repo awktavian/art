@@ -218,3 +218,209 @@ test("_playNext after disconnect stays disconnected rather than reverting to rea
   assert.equal(v._playing, false);
   assert.equal(closed, true);
 });
+
+test("_queueAudio rejects odd-byte PCM16 deltas via onError and ignores empty deltas without throwing", async () => {
+  const { MockWebSocket, instances } = makeMockWsClass();
+  let createBufferCalls = 0;
+  class MockAudioContext {
+    destination = {};
+    createBuffer(_ch, len) {
+      createBufferCalls++;
+      if (len <= 0) throw new RangeError("NotSupportedError: length must be > 0");
+      const data = new Float32Array(len);
+      return { getChannelData: () => data };
+    }
+    createBufferSource() {
+      return { connect() {}, start() { this.onended && this.onended(); } };
+    }
+    async close() {}
+  }
+  const atobStub = (s) => Buffer.from(s, "base64").toString("binary");
+  const w = loadBrowserLib("lib/realtime-voice.js", {
+    WebSocket: MockWebSocket,
+    setTimeout,
+    clearTimeout,
+    atob: atobStub,
+  });
+  w.AudioContext = MockAudioContext;
+
+  const errors = [];
+  const v = new w.RealtimeVoice({
+    proxyUrl: "wss://p.example/?project=clue&colony=kagami",
+    voice: "alloy",
+    onError: (e) => errors.push(e),
+  });
+  const conn = v.connect();
+  const ws = instances[0];
+  ws.onmessage({ data: JSON.stringify({ type: "proxy.session.created", session_id: "s-pcm" }) });
+  await conn;
+
+  // Empty base64 delta must not throw or call createBuffer(1, 0, ...).
+  assert.doesNotThrow(() => {
+    ws.onmessage({ data: JSON.stringify({ type: "response.audio.delta", delta: "" }) });
+  });
+  assert.equal(errors.length, 0);
+  assert.equal(createBufferCalls, 0);
+
+  // Odd byte-length base64 ("AA==" -> 1 byte) previously threw uncaught RangeError in Int16Array.
+  assert.doesNotThrow(() => {
+    ws.onmessage({ data: JSON.stringify({ type: "response.audio.delta", delta: "AA==" }) });
+  });
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /Malformed audio delta/);
+  assert.equal(createBufferCalls, 0);
+  v.disconnect();
+});
+
+test("startListening() cancelled by stopListening() or disconnect() mid-getUserMedia stops tracks and stays out of listening", async () => {
+  const { MockWebSocket, instances } = makeMockWsClass();
+  let resolveGUM;
+  let gumCalls = 0;
+  let audioCtxCalls = 0;
+
+  class MockAudioContext {
+    constructor() {
+      audioCtxCalls++;
+    }
+  }
+
+  const w = loadBrowserLib("lib/realtime-voice.js", {
+    WebSocket: MockWebSocket,
+    setTimeout,
+    clearTimeout,
+    navigator: {
+      mediaDevices: {
+        getUserMedia() {
+          gumCalls++;
+          return new Promise((resolve) => {
+            resolveGUM = resolve;
+          });
+        },
+      },
+    },
+  });
+  w.AudioContext = MockAudioContext;
+
+  const v = new w.RealtimeVoice({ proxyUrl: "wss://p.example/?project=clue&colony=kagami", voice: "alloy" });
+  const conn = v.connect();
+  const ws = instances[0];
+  ws.onmessage({ data: JSON.stringify({ type: "proxy.session.created", session_id: "s-mic" }) });
+  await conn;
+  ws.sent.length = 0;
+
+  // Overlapping startListening() before getUserMedia settles must only invoke getUserMedia once.
+  const p1 = v.startListening();
+  const p2 = v.startListening();
+  assert.equal(gumCalls, 1);
+
+  // User releases push-to-talk before getUserMedia resolves.
+  v.stopListening();
+  assert.equal(ws.sent.length, 0, "must not commit an empty buffer when capture never started");
+
+  let stoppedTracks = 0;
+  resolveGUM({ getTracks: () => [{ stop() { stoppedTracks++; } }] });
+  await Promise.all([p1, p2]);
+
+  assert.equal(stoppedTracks, 1, "resolved MediaStream tracks must be stopped immediately");
+  assert.equal(audioCtxCalls, 0, "must not allocate an AudioContext after cancellation");
+  assert.equal(v.state, "ready");
+  assert.equal(v.mediaStream, null);
+
+  // Same race when disconnect() happens while getUserMedia is pending.
+  const p3 = v.startListening();
+  assert.equal(gumCalls, 2);
+  v.disconnect();
+  assert.equal(v.state, "disconnected");
+
+  let stoppedTracks2 = 0;
+  resolveGUM({ getTracks: () => [{ stop() { stoppedTracks2++; } }] });
+  await p3;
+
+  assert.equal(stoppedTracks2, 1, "resolved MediaStream tracks after disconnect must be stopped");
+  assert.equal(audioCtxCalls, 0);
+  assert.equal(v.state, "disconnected");
+});
+
+test("startListening() stops acquired MediaStream tracks if AudioContext setup throws", async () => {
+  const { MockWebSocket, instances } = makeMockWsClass();
+  let stoppedTracks = 0;
+  class FailingAudioContext {
+    constructor() {
+      throw new Error("AudioContext blocked");
+    }
+  }
+  const w = loadBrowserLib("lib/realtime-voice.js", {
+    WebSocket: MockWebSocket,
+    setTimeout,
+    clearTimeout,
+    navigator: {
+      mediaDevices: {
+        async getUserMedia() {
+          return { getTracks: () => [{ stop() { stoppedTracks++; } }] };
+        },
+      },
+    },
+  });
+  w.AudioContext = FailingAudioContext;
+
+  const errors = [];
+  const v = new w.RealtimeVoice({
+    proxyUrl: "wss://p.example/?project=clue&colony=kagami",
+    voice: "alloy",
+    onError: (e) => errors.push(e),
+  });
+  const conn = v.connect();
+  instances[0].onmessage({ data: JSON.stringify({ type: "proxy.session.created", session_id: "s-err" }) });
+  await conn;
+
+  await v.startListening();
+  assert.equal(stoppedTracks, 1, "mic tracks must be stopped when AudioContext creation fails");
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /AudioContext blocked/);
+  assert.equal(v.state, "ready");
+  assert.equal(v.mediaStream, null);
+  v.disconnect();
+});
+
+test("disconnect() during _playNext stops active BufferSourceNode immediately", async () => {
+  let stoppedSource = false;
+  let closed = false;
+  class MockAudioContext {
+    destination = {};
+    createBuffer(_ch, len) {
+      const data = new Float32Array(len);
+      return { getChannelData: () => data };
+    }
+    createBufferSource() {
+      const src = {
+        connect() {},
+        start() {},
+        stop() {
+          stoppedSource = true;
+          if (src.onended) src.onended();
+        },
+      };
+      return src;
+    }
+    async close() {
+      closed = true;
+    }
+  }
+  const { MockWebSocket } = makeMockWsClass();
+  const w = loadBrowserLib("lib/realtime-voice.js", {
+    WebSocket: MockWebSocket,
+    setTimeout,
+    clearTimeout,
+  });
+  w.AudioContext = MockAudioContext;
+
+  const v = new w.RealtimeVoice({ proxyUrl: "wss://p.example/?project=clue&colony=kagami", voice: "alloy" });
+  v._audioQueue.push(new Int16Array([0, 1000]));
+  const playPromise = v._playNext();
+  assert.equal(v.state, "speaking");
+  v.disconnect();
+  await playPromise;
+  assert.equal(stoppedSource, true, "disconnect() must stop active playback source");
+  assert.equal(closed, true);
+  assert.equal(v.state, "disconnected");
+});
