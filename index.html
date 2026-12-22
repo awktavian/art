@@ -1557,6 +1557,11 @@
         var sections = Array.prototype.slice.call(
           document.querySelectorAll("section[data-group]"),
         );
+        // This directory is static markup; cache section membership once.
+        // Search still reads the card's current text attribute each time.
+        var sectionCards = sections.map(function (section) {
+          return section.querySelectorAll(".card");
+        });
         var count = document.getElementById("count");
         var empty = document.getElementById("empty");
         var total = cards.length;
@@ -1568,24 +1573,24 @@
           for (i = 0; i < cards.length; i++) {
             c = cards[i];
             var hit = !t || c.getAttribute("data-s").indexOf(t) !== -1;
-            c.hidden = !hit;
+            if (c.hidden === hit) c.hidden = !hit;
             if (hit) shown++;
           }
           for (i = 0; i < sections.length; i++) {
             var any = false,
-              cs = sections[i].querySelectorAll(".card");
+              cs = sectionCards[i];
             for (var j = 0; j < cs.length; j++) {
               if (!cs[j].hidden) {
                 any = true;
                 break;
               }
             }
-            sections[i].hidden = !any;
+            if (sections[i].hidden === any) sections[i].hidden = !any;
           }
-          empty.hidden = shown !== 0;
-          count.textContent = t
-            ? shown + " of " + total + " shown"
-            : total + " apps";
+          var noMatches = shown === 0;
+          if (empty.hidden === noMatches) empty.hidden = !noMatches;
+          var label = t ? shown + " of " + total + " shown" : total + " apps";
+          if (count.textContent !== label) count.textContent = label;
         }
         q.addEventListener("input", apply);
         document.addEventListener("keydown", function (e) {
