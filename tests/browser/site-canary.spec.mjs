@@ -76,6 +76,66 @@ test("directory is keyboard-operable and exposes named controls", async ({ page 
   assertRuntimeClean();
 });
 
+test("directory filtering preserves complete visibility and avoids repeated no-op DOM writes", async ({ page }) => {
+  const assertRuntimeClean = monitorRuntime(page);
+  await page.goto("/art/", { waitUntil: "load" });
+  const states = await page.evaluate(() => {
+    const q = document.getElementById("q");
+    const cards = [...document.querySelectorAll(".card")];
+    const sections = [...document.querySelectorAll("section[data-group]")];
+    const count = document.getElementById("count");
+    const empty = document.getElementById("empty");
+    const queries = ["cat", "catastrophe", "KAGAMI", "  math ", "no-such-public-piece", ""];
+    const result = [];
+    for (const query of queries) {
+      q.value = query;
+      q.dispatchEvent(new Event("input", { bubbles: true }));
+      const term = query.trim().toLowerCase();
+      const expected = cards.map(c => !term || c.getAttribute("data-s").includes(term));
+      const shown = expected.filter(Boolean).length;
+      const expectedSections = sections.map(s =>
+        [...s.querySelectorAll(".card")].some(c => expected[cards.indexOf(c)]));
+      const observer = new MutationObserver(() => {});
+      for (const node of [...cards, ...sections, empty]) {
+        observer.observe(node, { attributes: true, attributeFilter: ["hidden"] });
+      }
+      observer.observe(count, { childList: true });
+      q.dispatchEvent(new Event("input", { bubbles: true }));
+      const repeatedWrites = observer.takeRecords().length;
+      observer.disconnect();
+      result.push({
+        query,
+        visibility: cards.map(c => !c.hidden),
+        expected,
+        sections: sections.map(s => !s.hidden),
+        expectedSections,
+        count: count.textContent,
+        expectedCount: term ? `${shown} of ${cards.length} shown` : `${cards.length} apps`,
+        empty: !empty.hidden,
+        expectedEmpty: shown === 0,
+        repeatedWrites,
+      });
+    }
+    return result;
+  });
+  for (const row of states) {
+    expect(row.visibility, row.query).toEqual(row.expected);
+    expect(row.sections, row.query).toEqual(row.expectedSections);
+    expect(row.count, row.query).toBe(row.expectedCount);
+    expect(row.empty, row.query).toBe(row.expectedEmpty);
+    expect(row.repeatedWrites, row.query).toBe(0);
+  }
+  const filter = page.getByRole("searchbox", { name: "Filter apps by name or description" });
+  await filter.fill("catastrophe");
+  await filter.press("ArrowDown");
+  await expect(page.locator("a.card:visible").first()).toBeFocused();
+  await page.keyboard.press("End");
+  await expect(page.locator("a.card:visible").last()).toBeFocused();
+  await page.keyboard.press("Home");
+  await expect(page.locator("a.card:visible").first()).toBeFocused();
+  assertRuntimeClean();
+});
+
 test("representative interactive routes load without local runtime failures", async ({ page }) => {
   const assertRuntimeClean = monitorRuntime(page);
   for (const path of ["/art/gen/", "/art/figma/", "/art/weather/", "/art/weekend-metamorphosis/"]) {
