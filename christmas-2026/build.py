@@ -1,12 +1,14 @@
 """Authoring helper. Commit the rendered HTML; GitHub Pages needs no build."""
 from pathlib import Path
 from html import escape
+import hashlib
 import json
 import math
 
 ROOT = Path(__file__).resolve().parent
 BASE = "https://awktavian.github.io/art/christmas-2026/"
 GIFTS = json.loads((ROOT / "gifts.json").read_text())
+STYLE_VERSION = hashlib.sha256((ROOT / "site.css").read_bytes()).hexdigest()[:12]
 
 STAR = '<svg class="brand-mark" aria-hidden="true" viewBox="0 0 40 40"><path d="M20 1 23.7 16.3 39 20 23.7 23.7 20 39 16.3 23.7 1 20 16.3 16.3Z" fill="none" stroke="currentColor" stroke-width="1"/><path d="m20 9 2.2 8.8L31 20l-8.8 2.2L20 31l-2.2-8.8L9 20l8.8-2.2Z" fill="currentColor"/><circle cx="20" cy="20" r="18.5" fill="none" stroke="currentColor" stroke-opacity=".35" stroke-width=".5"/></svg>'
 
@@ -50,7 +52,7 @@ def head(title, description, path, prefix, noindex=False):
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="{prefix}../favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="{prefix}site.css">
+<link rel="stylesheet" href="{prefix}site.css?v={STYLE_VERSION}">
 <link rel="stylesheet" href="{prefix}experiments.css">
 <script type="module" src="{prefix}site.js"></script>
 </head>'''
