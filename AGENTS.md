@@ -9,6 +9,7 @@ Multi-project portfolio of interactive web apps and shared libraries. Canonical 
 
 | Project | Type | Entry Point | Port |
 |---------|------|-------------|---------|
+| **christmas-2026/** | Jacoby family gift collection and printable cards | `index.html` | static |
 | **robo-skip/** | PWA curling strategist | `index.html` | static |
 | **kagami-code-map/** | 3D semantic code viz | `index.html` | static |
 | **skippy/** | Beer can recruitment pitch | `index.html` | static |
