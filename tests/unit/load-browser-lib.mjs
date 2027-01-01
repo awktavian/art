@@ -15,6 +15,10 @@ import vm from "node:vm";
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 export function loadBrowserLib(relativePath, extraGlobals = {}) {
+  return loadBrowserLibs([relativePath], extraGlobals);
+}
+
+export function loadBrowserLibs(relativePaths, extraGlobals = {}) {
   const window = {};
   const context = vm.createContext({
     window,
@@ -26,8 +30,10 @@ export function loadBrowserLib(relativePath, extraGlobals = {}) {
     ...extraGlobals,
   });
   context.globalThis = context;
-  vm.runInContext(readFileSync(resolve(REPO, relativePath), "utf8"), context, {
-    filename: relativePath,
-  });
+  for (const relativePath of relativePaths) {
+    vm.runInContext(readFileSync(resolve(REPO, relativePath), "utf8"), context, {
+      filename: relativePath,
+    });
+  }
   return window;
 }
