@@ -9,7 +9,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { loadBrowserLib } from "./load-browser-lib.mjs";
+import { loadBrowserLib, loadBrowserLibs } from "./load-browser-lib.mjs";
 
 function caught(fn) {
   try {
@@ -154,4 +154,26 @@ test("non-WebSocket override protocols, non-string overrides, and external model
     resolveRealtimeEndpoint("voice", null),
     "ws://localhost:8791/v1/realtime",
   );
+});
+
+test("classic script clients coexist with the endpoint authority", () => {
+  for (const clients of [
+    ["lib/realtime-voice.js", "lib/scene-director.js"],
+    ["lib/scene-director.js", "lib/realtime-voice.js"],
+  ]) {
+    const w = loadBrowserLibs(["lib/realtime-endpoint.js", ...clients]);
+    assert.equal(w.TORUS_DUPLEX_PROTOCOL, "torus.llm-duplex/1");
+    assert.equal(typeof w.RealtimeVoice, "function");
+    assert.equal(typeof w.SceneDirector, "function");
+    const url = w.resolveRealtimeEndpoint("voice", { hostname: "localhost" });
+    assert.equal(url, "ws://localhost:8791/v1/realtime");
+    assert.ok(new w.RealtimeVoice({ proxyUrl: url, voice: "echo" }));
+    assert.ok(new w.SceneDirector({ proxyUrl: url }));
+    for (const Client of [w.RealtimeVoice, w.SceneDirector]) {
+      assert.throws(
+        () => new Client({ proxyUrl: "wss://api.openai.com/v1/realtime", voice: "echo" }),
+        /direct external model endpoints are forbidden/,
+      );
+    }
+  }
 });
