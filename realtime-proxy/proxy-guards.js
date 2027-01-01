@@ -1,49 +1,75 @@
 /**
- * Pure configuration, CORS/upgrade, rate-limit, frame-door, and session-history
- * guards for realtime-proxy/server.js and realtime-proxy/claude-proxy.js.
+ * Pure configuration, Torus duplex framing, fail-closed CBF safety barrier,
+ * CORS/upgrade, rate-limit, and per-frame relay guards for
+ * realtime-proxy/server.js.
  *
  * Kept free of external npm imports so the root `npm run test:unit` suite
- * exercises these invariants offline without installing Docker-only proxy deps,
- * matching realtime-proxy/cost-meter.js.
+ * exercises these invariants offline without installing Docker-only proxy deps.
  */
 
-export const PRICE_ENV = Object.freeze({
-  textIn: 'REALTIME_PRICE_TEXT_IN_PER_MTOK',
-  textOut: 'REALTIME_PRICE_TEXT_OUT_PER_MTOK',
-  audioIn: 'REALTIME_PRICE_AUDIO_IN_PER_MTOK',
-  audioOut: 'REALTIME_PRICE_AUDIO_OUT_PER_MTOK',
-});
+export const TORUS_DUPLEX_PROTOCOL = 'torus.llm-duplex/1';
+export const DEFAULT_TORUS_DUPLEX_URL = 'ws://127.0.0.1:8791/v1/realtime';
+export const TORUS_DUPLEX_CONTROL_PATH = '/app/v1/torus/duplex';
+export const TORUS_RESIDENT_SLOTS = 16;
+export const TORUS_FREY_SLOTS = Object.freeze([12, 13, 14, 15]);
+export const TORUS_SLOTS_HEADER = '16:12-16';
+export const TORUS_GENESIS_RECEIPT = '0'.repeat(64);
 
-// ART-H25: the director prices, on the same env-price pattern. The Anthropic
-// Messages surface is text — input_tokens/output_tokens, no audio modality —
-// so there are two knobs, not four; audio legs meter at 0 because the stream
-// never reports any. Prices are per-provider facts (a Sonnet token is not a
-// gpt-realtime token); the BUDGETS (MAX_SESSIONS, RATE_*, SESSION_COST_CAP,
-// ALLOWED_ORIGINS) stay one shared knob across both proxies (H24 rec 2).
-export const CLAUDE_PRICE_ENV = Object.freeze({
-  textIn: 'CLAUDE_PRICE_TEXT_IN_PER_MTOK',
-  textOut: 'CLAUDE_PRICE_TEXT_OUT_PER_MTOK',
-});
+export const EXTERNAL_MODEL_HOSTS = Object.freeze([
+  'openai.com',
+  'anthropic.com',
+  'openrouter.ai',
+  'generativelanguage.googleapis.com',
+  'api.groq.com',
+  'api.together.xyz',
+  'api.mistral.ai',
+  'api.cohere.ai',
+  'api.cohere.com',
+  'api.deepseek.com',
+  'api.perplexity.ai',
+  'api.x.ai',
+]);
 
-/**
- * Read a *_PER_MTOK price table from env. Every entry is required — a missing
- * or junk price names itself in `missing` and the proxy refuses to start: a
- * cap enforced on an invented or zeroed number caps nothing (the H22 lesson,
- * applied to prices). Same rule, one parser, both proxies.
- */
-function parsePrices(env, priceEnv, missing, modelLabel) {
-  const prices = {};
-  for (const [key, envName] of Object.entries(priceEnv)) {
-    const raw = env?.[envName];
-    const trimmed = typeof raw === 'string' ? raw.trim() : '';
-    const value = Number(trimmed);
-    if (raw === undefined || trimmed === '' || !Number.isFinite(value) || value < 0) {
-      missing.push(`${envName} (USD per 1M tokens for ${modelLabel})`);
-      continue;
-    }
-    prices[key] = value;
+export function isExternalModelHost(hostname) {
+  if (typeof hostname !== 'string') return false;
+  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return false;
+  return EXTERNAL_MODEL_HOSTS.some((blocked) => host === blocked || host.endsWith(`.${blocked}`));
+}
+
+export function parseTorusDuplexUrl(raw) {
+  if (raw === undefined || raw === null || (typeof raw === 'string' && raw.trim() === '')) {
+    return { ok: true, value: DEFAULT_TORUS_DUPLEX_URL };
   }
-  return prices;
+  if (typeof raw !== 'string') {
+    return {
+      ok: false,
+      error: `TORUS_DUPLEX_URL (must be a ws:// or wss:// URL string, got ${typeof raw})`,
+    };
+  }
+  const trimmed = raw.trim();
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return {
+      ok: false,
+      error: `TORUS_DUPLEX_URL (must be a valid ws:// or wss:// URL, got ${JSON.stringify(raw)})`,
+    };
+  }
+  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    return {
+      ok: false,
+      error: `TORUS_DUPLEX_URL (must use ws:// or wss://, got ${JSON.stringify(parsed.protocol)})`,
+    };
+  }
+  if (isExternalModelHost(parsed.hostname)) {
+    return {
+      ok: false,
+      error: `TORUS_DUPLEX_URL (external model host ${JSON.stringify(parsed.hostname)} is forbidden — route through unified Torus duplex interface)`,
+    };
+  }
+  return { ok: true, value: parsed.toString() };
 }
 
 export function parsePositiveIntEnv(env, name, fallback, { max = Number.MAX_SAFE_INTEGER } = {}) {
@@ -77,22 +103,23 @@ export function parseAllowedOrigins(raw) {
 
 export function parseProxyConfig(env = process.env) {
   const missing = [];
-  const apiKey = typeof env?.OPENAI_API_KEY === 'string' ? env.OPENAI_API_KEY.trim() : '';
-  const model = typeof env?.REALTIME_MODEL === 'string' ? env.REALTIME_MODEL.trim() : '';
 
-  if (!apiKey) missing.push('OPENAI_API_KEY (the upstream credential)');
-  if (!model) {
+  const torusUrl = parseTorusDuplexUrl(env?.TORUS_DUPLEX_URL);
+  if (!torusUrl.ok) missing.push(torusUrl.error);
+
+  const rawProtocol = env?.TORUS_DUPLEX_PROTOCOL;
+  const protocol =
+    rawProtocol === undefined || (typeof rawProtocol === 'string' && rawProtocol.trim() === '')
+      ? TORUS_DUPLEX_PROTOCOL
+      : String(rawProtocol).trim();
+  if (protocol !== TORUS_DUPLEX_PROTOCOL) {
     missing.push(
-      'REALTIME_MODEL (the exact OpenAI Realtime model id; no default — a stale ' +
-        'built-in name silently pins every session to a retired model)'
+      `TORUS_DUPLEX_PROTOCOL (must be ${JSON.stringify(TORUS_DUPLEX_PROTOCOL)}, got ${JSON.stringify(rawProtocol)})`,
     );
   }
 
-  const prices = parsePrices(env, PRICE_ENV, missing, model || 'REALTIME_MODEL');
-
   const port = parsePositiveIntEnv(env, 'PROXY_PORT', 8766, { max: 65535 });
   const maxSessions = parsePositiveIntEnv(env, 'MAX_SESSIONS', 5);
-  const sessionCostCap = parsePositiveIntEnv(env, 'SESSION_COST_CAP', 200);
   const rateTokensPerSec = parsePositiveIntEnv(env, 'RATE_TOKENS_PER_SEC', 10);
   const rateBucketMax = parsePositiveIntEnv(env, 'RATE_BUCKET_MAX', 30);
   // ART-H23 per-frame ceilings. The token bucket counts frames, not bytes, and
@@ -103,7 +130,7 @@ export function parseProxyConfig(env = process.env) {
   const maxClientFrameBytes = parsePositiveIntEnv(env, 'MAX_CLIENT_FRAME_BYTES', 262144, { max: 8388608 });
   const maxUpstreamFrameBytes = parsePositiveIntEnv(env, 'MAX_UPSTREAM_FRAME_BYTES', 1048576, { max: 16777216 });
 
-  for (const check of [port, maxSessions, sessionCostCap, rateTokensPerSec, rateBucketMax, maxClientFrameBytes, maxUpstreamFrameBytes]) {
+  for (const check of [port, maxSessions, rateTokensPerSec, rateBucketMax, maxClientFrameBytes, maxUpstreamFrameBytes]) {
     if (!check.ok) missing.push(check.error);
   }
 
@@ -116,76 +143,121 @@ export function parseProxyConfig(env = process.env) {
     missing: [],
     config: {
       port: port.value,
-      openAiApiKey: apiKey,
+      torusDuplexUrl: torusUrl.value,
+      torusProtocol: protocol,
+      torusControlPath: TORUS_DUPLEX_CONTROL_PATH,
       maxSessions: maxSessions.value,
-      sessionCostCap: sessionCostCap.value,
       rateTokensPerSec: rateTokensPerSec.value,
       rateBucketMax: rateBucketMax.value,
       maxClientFrameBytes: maxClientFrameBytes.value,
       maxUpstreamFrameBytes: maxUpstreamFrameBytes.value,
       allowedOrigins: parseAllowedOrigins(env?.ALLOWED_ORIGINS),
-      realtimeModel: model,
-      openAiRealtimeUrl: `wss://api.openai.com/v1/realtime?model=${encodeURIComponent(model)}`,
-      prices,
     },
   };
 }
 
-export function parseClaudeProxyConfig(env = process.env) {
-  const missing = [];
-  const apiKey = typeof env?.ANTHROPIC_API_KEY === 'string' ? env.ANTHROPIC_API_KEY.trim() : '';
-  const model = typeof env?.CLAUDE_DIRECTOR_MODEL === 'string' ? env.CLAUDE_DIRECTOR_MODEL.trim() : '';
-  const port = parsePositiveIntEnv(env, 'CLAUDE_PROXY_PORT', 8767, { max: 65535 });
-  const maxFrameBytes = parsePositiveIntEnv(env, 'MAX_FRAME_BYTES', 262144, { max: 8388608 });
-  // ART-H24 admission trio, on the same env budget as server.js: MAX_SESSIONS,
-  // RATE_TOKENS_PER_SEC, RATE_BUCKET_MAX, ALLOWED_ORIGINS. Each proxy caps its
-  // own fan-out to its own paid sink; an operator running both shares one knob
-  // deliberately. Before this, claude-proxy admitted unlimited director
-  // sessions and every scene_tick fanned straight into api.anthropic.com.
-  const maxSessions = parsePositiveIntEnv(env, 'MAX_SESSIONS', 5);
-  const rateTokensPerSec = parsePositiveIntEnv(env, 'RATE_TOKENS_PER_SEC', 10);
-  const rateBucketMax = parsePositiveIntEnv(env, 'RATE_BUCKET_MAX', 30);
-  // ART-H25 cost cap, on the SAME knob name and default as server.js — one
-  // operator budget governs both proxies (H24 rec 2). The prices are required
-  // (see CLAUDE_PRICE_ENV): the trio bounds where/how many/how fast a director
-  // session fans out; only metered cents say what it SPENDS before 4028 cuts it.
-  const sessionCostCap = parsePositiveIntEnv(env, 'SESSION_COST_CAP', 200);
-
-  if (!apiKey) missing.push('ANTHROPIC_API_KEY');
-  if (!model) {
-    missing.push('CLAUDE_DIRECTOR_MODEL (exact Anthropic model id, e.g. from the Anthropic models API)');
+/**
+ * Fail-closed CBF safety barrier check (h(x) >= 0).
+ *
+ * Accepts either a scalar h value (must be a finite number >= 0) or a decoded
+ * JSON frame object (any explicit cbf_h / h / barrier_h / torus.cbf_h / cbf.h
+ * field must be finite and >= 0, and any explicit cbf_ok / cbf.ok flag must
+ * not be false). Returns `{ ok: false, violation: 'cbf-barrier', h }` on any
+ * violation so callers refuse actuation fail-closed.
+ */
+export function evaluateCbfBarrier(input) {
+  if (typeof input === 'number') {
+    if (!Number.isFinite(input) || input < 0) {
+      return { ok: false, violation: 'cbf-barrier', h: input };
+    }
+    return { ok: true, h: input };
   }
-  const claudePrices = parsePrices(env, CLAUDE_PRICE_ENV, missing, model || 'CLAUDE_DIRECTOR_MODEL');
-  for (const check of [port, maxFrameBytes, maxSessions, rateTokensPerSec, rateBucketMax, sessionCostCap]) {
-    if (!check.ok) missing.push(check.error);
+  if (!isPlainObject(input)) {
+    return { ok: false, violation: 'cbf-barrier', h: null };
   }
 
-  if (missing.length > 0) {
-    return { ok: false, missing, config: null };
+  if (input.cbf_ok === false || input.torus?.cbf_ok === false || input.cbf?.ok === false) {
+    return { ok: false, violation: 'cbf-barrier', h: extractFirstDefinedBarrier(input) };
   }
-  return {
-    ok: true,
-    missing: [],
-    config: {
-      port: port.value,
-      apiKey,
-      model,
-      maxFrameBytes: maxFrameBytes.value,
-      maxSessions: maxSessions.value,
-      rateTokensPerSec: rateTokensPerSec.value,
-      rateBucketMax: rateBucketMax.value,
-      sessionCostCap: sessionCostCap.value,
-      // CostMeter-shaped table; the director stream has no audio modality, so
-      // those legs exist at 0 to keep ONE meter module, not to price anything.
-      prices: Object.freeze({
-        textIn: claudePrices.textIn,
-        textOut: claudePrices.textOut,
-        audioIn: 0,
-        audioOut: 0,
-      }),
-      allowedOrigins: parseAllowedOrigins(env?.ALLOWED_ORIGINS),
-    },
-  };
+
+  const candidates = [];
+  if (Object.hasOwn(input, 'cbf_h')) candidates.push(input.cbf_h);
+  if (Object.hasOwn(input, 'h')) candidates.push(input.h);
+  if (Object.hasOwn(input, 'barrier_h')) candidates.push(input.barrier_h);
+  if (isPlainObject(input.torus)) {
+    if (Object.hasOwn(input.torus, 'cbf_h')) candidates.push(input.torus.cbf_h);
+    if (Object.hasOwn(input.torus, 'h')) candidates.push(input.torus.h);
+  }
+  if (isPlainObject(input.cbf)) {
+    if (Object.hasOwn(input.cbf, 'h')) candidates.push(input.cbf.h);
+    if (Object.hasOwn(input.cbf, 'cbf_h')) candidates.push(input.cbf.cbf_h);
+  }
+
+  let observedH = null;
+  for (const val of candidates) {
+    if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) {
+      return { ok: false, violation: 'cbf-barrier', h: typeof val === 'number' ? val : null };
+    }
+    observedH = val;
+  }
+
+  return { ok: true, h: observedH };
+}
+
+function extractFirstDefinedBarrier(frame) {
+  for (const v of [frame.cbf_h, frame.h, frame.barrier_h, frame.torus?.cbf_h, frame.torus?.h, frame.cbf?.h]) {
+    if (typeof v === 'number') return v;
+  }
+  return null;
+}
+
+/**
+ * Construct canonical `X-Z8-Torus-*` handshake headers for the unified
+ * full-duplex Torus realtime interface (`torus.llm-duplex/1`).
+ *
+ * Fails closed (throws RangeError) if `cbfH` violates `h >= 0` or if session
+ * identity / step / damping metadata is malformed.
+ */
+export function buildTorusDuplexHeaders({
+  sessionId,
+  stepSeq = 0,
+  receipt = TORUS_GENESIS_RECEIPT,
+  prevReceipt = TORUS_GENESIS_RECEIPT,
+  cbfH = 1.0,
+  slots = TORUS_SLOTS_HEADER,
+  damping = 1.0,
+  shadowOnly = false,
+  hodgeWeld = true,
+  modality = 'audio+text',
+} = {}) {
+  if (typeof sessionId !== 'string' || !sessionId.trim()) {
+    throw new RangeError('buildTorusDuplexHeaders: sessionId must be a non-empty string');
+  }
+  if (!Number.isSafeInteger(stepSeq) || stepSeq < 0) {
+    throw new RangeError(`buildTorusDuplexHeaders: stepSeq must be a non-negative integer, got ${stepSeq}`);
+  }
+  const barrier = evaluateCbfBarrier(cbfH);
+  if (!barrier.ok) {
+    throw new RangeError(`buildTorusDuplexHeaders: fail-closed CBF barrier violation (h=${cbfH} < 0)`);
+  }
+  if (typeof damping !== 'number' || !Number.isFinite(damping) || damping <= 0 || damping > 1) {
+    throw new RangeError(`buildTorusDuplexHeaders: damping must be in (0, 1], got ${damping}`);
+  }
+
+  return Object.freeze({
+    'X-Z8-Torus-Protocol': TORUS_DUPLEX_PROTOCOL,
+    'X-Z8-Torus-Session-Id': sessionId.trim(),
+    'X-Z8-Torus-Step-Seq': String(stepSeq),
+    'X-Z8-Torus-Receipt': typeof receipt === 'string' && receipt.length > 0 ? receipt : TORUS_GENESIS_RECEIPT,
+    'X-Z8-Torus-Prev-Receipt':
+      typeof prevReceipt === 'string' && prevReceipt.length > 0 ? prevReceipt : TORUS_GENESIS_RECEIPT,
+    'X-Z8-Torus-Cbf-H': String(cbfH),
+    'X-Z8-Torus-Slots': typeof slots === 'string' && slots.length > 0 ? slots : TORUS_SLOTS_HEADER,
+    'X-Z8-Torus-Damping': String(damping),
+    'X-Z8-Torus-Shadow-Only': shadowOnly ? 'true' : 'false',
+    'X-Z8-Torus-Hodge-Weld': hodgeWeld ? 'true' : 'false',
+    'X-Z8-Torus-Modality': typeof modality === 'string' && modality.trim() ? modality.trim() : 'audio+text',
+  });
 }
 
 /**
@@ -236,24 +308,18 @@ export function parseRequestUrl(rawUrl) {
 }
 
 /**
- * The per-frame door (ART-H23), applied to every WebSocket message handler in
- * the realtime-proxy family BEFORE the frame reaches any sink — upstream on
- * the operator's API key, the browser client, director history, or the cost
- * meter. Census: before this existed, server.js relayed `data.toString()` of
- * anything a client sent (binary, non-JSON, non-object, up to the ws default
- * 100 MiB transport buffer) and forwarded whatever OpenAI sent back the same
- * unbounded way.
+ * The per-frame door (ART-H23 + Torus CBF gate), applied to every WebSocket
+ * message handler in realtime-proxy/server.js BEFORE the frame reaches any
+ * sink — upstream Torus duplex or the browser client.
  *
  * Policy, per hostile-frame class:
- *   binary          → reject (the Realtime protocol is JSON text events)
- *   > maxBytes      → reject 'oversize' (bounded read before any parse/alloc)
- *   invalid UTF-8   → reject 'not-utf8'
- *   not JSON object → reject 'not-json' / 'not-object'
- *   missing/insane `type` → reject 'no-type' (every protocol event carries a
- *     short string type; the caller still routes on the value, this is not an
- *     allowlist — a new legitimate event type passes)
- *   flood           → the caller's TokenBucket counts frames; maxBytes closes
- *     the byte dimension the count cap could not see
+ *   binary              → reject (the Torus duplex realtime protocol is JSON text events)
+ *   > maxBytes          → reject 'oversize' (bounded read before any parse/alloc)
+ *   invalid UTF-8       → reject 'not-utf8'
+ *   not JSON object     → reject 'not-json' / 'not-object'
+ *   missing/insane type → reject 'no-type'
+ *   foreign protocol    → reject 'protocol-mismatch' (when `protocol` is present and !== 'torus.llm-duplex/1')
+ *   CBF h < 0 / NaN     → reject 'cbf-barrier' (fail-closed safety barrier)
  *
  * Fails closed on an insane ceiling: an unset or garbage maxBytes rejects
  * rather than adopting. `requireEventObject: false` keeps the transport doors
@@ -296,7 +362,14 @@ export function evaluateRelayFrame(data, { isBinary = false, maxBytes, requireEv
   if (typeof event.type !== 'string' || event.type.length === 0 || event.type.length > 128) {
     return { adopt: false, violation: 'no-type' };
   }
-  return { adopt: true, text, event, byteLength: view.byteLength };
+  if (event.protocol !== undefined && event.protocol !== TORUS_DUPLEX_PROTOCOL) {
+    return { adopt: false, violation: 'protocol-mismatch' };
+  }
+  const cbf = evaluateCbfBarrier(event);
+  if (!cbf.ok) {
+    return { adopt: false, violation: 'cbf-barrier', h: cbf.h };
+  }
+  return { adopt: true, text, event, byteLength: view.byteLength, cbfH: cbf.h };
 }
 
 export class TokenBucket {
@@ -334,127 +407,4 @@ export class TokenBucket {
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-export function buildSceneTickUserContent(msg) {
-  const safeMsg = isPlainObject(msg) ? msg : {};
-  const state = isPlainObject(safeMsg.scene_state) ? safeMsg.scene_state : {};
-  const elapsedMs = Number(safeMsg.elapsed_ms);
-  return JSON.stringify({
-    tick: safeMsg.tick_number ?? null,
-    elapsed_seconds: Number.isFinite(elapsedMs) ? Math.round(elapsedMs / 1000) : 0,
-    characters: state.characters ?? null,
-    recent_events: Array.isArray(safeMsg.events) ? safeMsg.events : [],
-    world: state.world ?? null,
-  });
-}
-
-/**
- * Stateful per-connection coordinator for Claude Scene Director ticks:
- *   - Serializes concurrent `scene_tick` frames so `history` never interleaves.
- *   - Commits `(user, assistant)` pairs atomically ONLY after a valid JSON beat
- *     arrives, keeping `history` strictly alternating `[user, assistant, ...]`
- *     even across transient API errors or malformed responses.
- *   - Aborts any in-flight stream immediately when the client disconnects.
- */
-export function createDirectorSession({ streamTurn, send, onLogError = () => {}, maxExchanges = 10 }) {
-  const history = [];
-  let closed = false;
-  let activeStream = null;
-  let queue = Promise.resolve();
-
-  function safeSend(payload) {
-    if (closed) return;
-    send(payload);
-  }
-
-  async function runTick(msg) {
-    if (closed) return;
-    const safeMsg = isPlainObject(msg) ? msg : {};
-    const userContent = buildSceneTickUserContent(safeMsg);
-    const messages = [...history, { role: 'user', content: userContent }];
-
-    try {
-      const fullResponse = await streamTurn({
-        messages,
-        registerStream(stream) {
-          activeStream = stream;
-          if (closed && stream && typeof stream.abort === 'function') {
-            stream.abort();
-          }
-        },
-      });
-      activeStream = null;
-      if (closed) return;
-
-      let parsed;
-      try {
-        parsed = JSON.parse(fullResponse);
-      } catch {
-        parsed = null;
-      }
-      if (!isPlainObject(parsed)) {
-        onLogError('parse', String(fullResponse).slice(0, 200));
-        safeSend({ type: 'error', message: 'Invalid JSON from AI' });
-        return;
-      }
-
-      history.push(
-        { role: 'user', content: userContent },
-        { role: 'assistant', content: fullResponse },
-      );
-      while (history.length > maxExchanges * 2) {
-        history.splice(0, 2);
-      }
-
-      if (Array.isArray(parsed.actions)) {
-        for (const action of parsed.actions) {
-          if (isPlainObject(action)) {
-            safeSend({ type: 'action', ...action });
-          }
-        }
-      }
-      if (Array.isArray(parsed.audio_cues)) {
-        safeSend({ type: 'audio_cues', cues: parsed.audio_cues });
-      }
-      if (isPlainObject(parsed.title_card)) {
-        safeSend({ type: 'title_card', ...parsed.title_card });
-      }
-      if (isPlainObject(parsed.camera)) {
-        safeSend({ type: 'camera', ...parsed.camera });
-      }
-      safeSend({
-        type: 'beat_complete',
-        scene_beat: parsed.scene_beat ?? null,
-        tick: safeMsg.tick_number ?? null,
-      });
-    } catch (apiErr) {
-      activeStream = null;
-      if (closed) return;
-      const message = apiErr instanceof Error ? apiErr.message : String(apiErr);
-      onLogError('api', message);
-      safeSend({ type: 'error', message });
-    }
-  }
-
-  return {
-    enqueueTick(msg) {
-      queue = queue.then(() => runTick(msg));
-      return queue;
-    },
-    close() {
-      closed = true;
-      if (activeStream && typeof activeStream.abort === 'function') {
-        try {
-          activeStream.abort();
-        } catch {
-          // Ignore abort races on already-settled streams.
-        }
-      }
-      activeStream = null;
-    },
-    getHistorySnapshot() {
-      return history.map((entry) => ({ ...entry }));
-    },
-  };
 }

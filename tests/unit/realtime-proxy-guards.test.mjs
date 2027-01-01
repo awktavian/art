@@ -1,6 +1,6 @@
 /**
- * Pinning tests for realtime-proxy/proxy-guards.js, server.js, claude-proxy.js,
- * and Dockerfile module completeness.
+ * Pinning tests for realtime-proxy/proxy-guards.js, unified Torus full-duplex
+ * config/headers/CBF barrier enforcement, and Dockerfile module completeness.
  */
 import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
@@ -9,42 +9,41 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  DEFAULT_TORUS_DUPLEX_URL,
+  TORUS_DUPLEX_CONTROL_PATH,
+  TORUS_DUPLEX_PROTOCOL,
+  TORUS_GENESIS_RECEIPT,
+  TORUS_SLOTS_HEADER,
   TokenBucket,
-  buildSceneTickUserContent,
-  createDirectorSession,
+  buildTorusDuplexHeaders,
+  evaluateCbfBarrier,
   evaluateHttpCors,
+  evaluateRelayFrame,
+  isExternalModelHost,
   isWsOriginAllowed,
   parseAllowedOrigins,
-  parseClaudeProxyConfig,
   parseProxyConfig,
   parseRequestUrl,
+  parseTorusDuplexUrl,
 } from "../../realtime-proxy/proxy-guards.js";
 
 const REPO = resolve(dirname(fileURLToPath(import.meta.url)), "..", "..");
 const PROXY_DIR = join(REPO, "realtime-proxy");
 
-const BASE_ENV = Object.freeze({
-  OPENAI_API_KEY: "sk-test-key",
-  REALTIME_MODEL: "gpt-realtime",
-  REALTIME_PRICE_TEXT_IN_PER_MTOK: "4",
-  REALTIME_PRICE_TEXT_OUT_PER_MTOK: "24",
-  REALTIME_PRICE_AUDIO_IN_PER_MTOK: "32",
-  REALTIME_PRICE_AUDIO_OUT_PER_MTOK: "64",
-});
-
-test("parseProxyConfig rejects non-positive or non-integer caps and rates so NaN cannot disable limits", () => {
-  const good = parseProxyConfig(BASE_ENV);
+test("parseProxyConfig defaults cleanly to unified Torus full-duplex interface and rejects bad bounds", () => {
+  const good = parseProxyConfig({});
   assert.equal(good.ok, true);
-  assert.equal(good.config.sessionCostCap, 200);
+  assert.equal(good.config.torusDuplexUrl, DEFAULT_TORUS_DUPLEX_URL);
+  assert.equal(good.config.torusProtocol, TORUS_DUPLEX_PROTOCOL);
+  assert.equal(good.config.port, 8766);
   assert.equal(good.config.maxSessions, 5);
   assert.equal(good.config.rateTokensPerSec, 10);
   assert.equal(good.config.rateBucketMax, 30);
+  assert.equal(good.config.maxClientFrameBytes, 262144);
+  assert.equal(good.config.maxUpstreamFrameBytes, 1048576);
+  assert.equal(good.config.allowedOrigins, null);
 
   for (const [key, badValue] of [
-    ["SESSION_COST_CAP", "invalid"],
-    ["SESSION_COST_CAP", "0"],
-    ["SESSION_COST_CAP", "-10"],
-    ["SESSION_COST_CAP", "12.5"],
     ["MAX_SESSIONS", "NaN"],
     ["MAX_SESSIONS", "0"],
     ["RATE_TOKENS_PER_SEC", "0"],
@@ -52,8 +51,13 @@ test("parseProxyConfig rejects non-positive or non-integer caps and rates so NaN
     ["PROXY_PORT", "0"],
     ["PROXY_PORT", "70000"],
     ["PROXY_PORT", "abc"],
+    ["TORUS_DUPLEX_PROTOCOL", "openai.realtime/1"],
+    ["TORUS_DUPLEX_URL", "https://127.0.0.1:8791/v1/realtime"],
+    ["TORUS_DUPLEX_URL", "wss://api.openai.com/v1/realtime"],
+    ["TORUS_DUPLEX_URL", "wss://api.anthropic.com/v1/messages"],
+    ["TORUS_DUPLEX_URL", "wss://openrouter.ai/api/v1"],
   ]) {
-    const res = parseProxyConfig({ ...BASE_ENV, [key]: badValue });
+    const res = parseProxyConfig({ [key]: badValue });
     assert.equal(res.ok, false, `${key}=${badValue} must fail validation`);
     assert.ok(
       res.missing.some((entry) => entry.startsWith(key)),
@@ -62,17 +66,13 @@ test("parseProxyConfig rejects non-positive or non-integer caps and rates so NaN
   }
 });
 
-test("parseProxyConfig URL-encodes REALTIME_MODEL and strips empty ALLOWED_ORIGINS entries", () => {
+test("parseProxyConfig normalizes TORUS_DUPLEX_URL and strips empty ALLOWED_ORIGINS entries", () => {
   const res = parseProxyConfig({
-    ...BASE_ENV,
-    REALTIME_MODEL: "gpt-realtime&foo=bar#baz",
+    TORUS_DUPLEX_URL: "wss://torus.kagami.internal:8791/v1/realtime",
     ALLOWED_ORIGINS: " https://awktavian.github.io , , https://localhost:4173 , ",
   });
   assert.equal(res.ok, true);
-  assert.equal(
-    res.config.openAiRealtimeUrl,
-    "wss://api.openai.com/v1/realtime?model=gpt-realtime%26foo%3Dbar%23baz",
-  );
+  assert.equal(res.config.torusDuplexUrl, "wss://torus.kagami.internal:8791/v1/realtime");
   assert.deepEqual(res.config.allowedOrigins, [
     "https://awktavian.github.io",
     "https://localhost:4173",
@@ -80,10 +80,98 @@ test("parseProxyConfig URL-encodes REALTIME_MODEL and strips empty ALLOWED_ORIGI
   assert.equal(parseAllowedOrigins(" , , "), null);
 });
 
+test("parseTorusDuplexUrl and isExternalModelHost reject external model provider endpoints fail-closed", () => {
+  for (const externalUrl of [
+    "wss://api.openai.com/v1/realtime",
+    "wss://realtime.openai.com/v1/realtime",
+    "wss://api.anthropic.com/v1/messages",
+    "wss://api.openrouter.ai/v1/realtime",
+    "wss://generativelanguage.googleapis.com/v1/realtime",
+    "wss://api.groq.com/openai/v1/realtime",
+    "wss://api.cohere.ai/v1",
+    "wss://api.mistral.ai/v1",
+    "wss://api.perplexity.ai/v1",
+    "wss://api.x.ai/v1",
+  ]) {
+    const parsed = parseTorusDuplexUrl(externalUrl);
+    assert.equal(parsed.ok, false, `external model URL ${externalUrl} must be refused`);
+    assert.match(parsed.error, /external model host/i);
+    assert.equal(isExternalModelHost(new URL(externalUrl).hostname), true);
+  }
+
+  for (const localUrl of [
+    "ws://127.0.0.1:8791/v1/realtime",
+    "ws://localhost:8791/v1/realtime",
+    "wss://torus.awkronos.internal/v1/realtime",
+  ]) {
+    const parsed = parseTorusDuplexUrl(localUrl);
+    assert.equal(parsed.ok, true, `Torus URL ${localUrl} must be allowed`);
+  }
+});
+
+test("buildTorusDuplexHeaders emits canonical X-Z8-Torus-* headers and refuses h < 0 fail-closed", () => {
+  const headers = buildTorusDuplexHeaders({
+    sessionId: "s-42",
+    stepSeq: 3,
+    cbfH: 0.75,
+    modality: "audio+text",
+  });
+  assert.equal(headers["X-Z8-Torus-Protocol"], TORUS_DUPLEX_PROTOCOL);
+  assert.equal(headers["X-Z8-Torus-Session-Id"], "s-42");
+  assert.equal(headers["X-Z8-Torus-Step-Seq"], "3");
+  assert.equal(headers["X-Z8-Torus-Receipt"], TORUS_GENESIS_RECEIPT);
+  assert.equal(headers["X-Z8-Torus-Prev-Receipt"], TORUS_GENESIS_RECEIPT);
+  assert.equal(headers["X-Z8-Torus-Cbf-H"], "0.75");
+  assert.equal(headers["X-Z8-Torus-Slots"], TORUS_SLOTS_HEADER);
+  assert.equal(headers["X-Z8-Torus-Damping"], "1");
+  assert.equal(headers["X-Z8-Torus-Shadow-Only"], "false");
+  assert.equal(headers["X-Z8-Torus-Hodge-Weld"], "true");
+  assert.equal(headers["X-Z8-Torus-Modality"], "audio+text");
+
+  assert.throws(() => buildTorusDuplexHeaders({ sessionId: "s-1", cbfH: -0.001 }), RangeError);
+  assert.throws(() => buildTorusDuplexHeaders({ sessionId: "s-1", cbfH: Number.NaN }), RangeError);
+  assert.throws(() => buildTorusDuplexHeaders({ sessionId: "s-1", cbfH: Number.POSITIVE_INFINITY }), RangeError);
+  assert.throws(() => buildTorusDuplexHeaders({ sessionId: "" }), RangeError);
+});
+
+test("evaluateCbfBarrier and evaluateRelayFrame enforce fail-closed CBF h >= 0 and Torus protocol", () => {
+  assert.deepEqual(evaluateCbfBarrier({ type: "response.audio.delta" }), { ok: true, h: null });
+  assert.deepEqual(evaluateCbfBarrier({ type: "torus.step", cbf_h: 0 }), { ok: true, h: 0 });
+  assert.deepEqual(evaluateCbfBarrier({ type: "torus.step", torus: { cbf_h: 0.96 } }), { ok: true, h: 0.96 });
+
+  for (const hostile of [
+    { type: "torus.step", cbf_h: -0.01 },
+    { type: "torus.step", h: -1 },
+    { type: "torus.step", barrier_h: -0.5 },
+    { type: "torus.step", torus: { cbf_h: -0.1 } },
+    { type: "torus.step", torus: { h: "nan" } },
+    { type: "torus.step", cbf: { h: -0.2 } },
+    { type: "torus.step", cbf_ok: false },
+    { type: "torus.cbf.refused", h: -0.2 },
+  ]) {
+    assert.equal(evaluateCbfBarrier(hostile).ok, false, `must refuse ${JSON.stringify(hostile)}`);
+    const res = evaluateRelayFrame(JSON.stringify(hostile), { maxBytes: 4096 });
+    assert.equal(res.adopt, false);
+    assert.equal(res.violation, "cbf-barrier");
+  }
+
+  // Foreign protocol tag fails closed while canonical torus.llm-duplex/1 passes.
+  assert.equal(
+    evaluateRelayFrame(JSON.stringify({ type: "session.update", protocol: "openai.realtime/1" }), { maxBytes: 4096 }).violation,
+    "protocol-mismatch",
+  );
+  const ok = evaluateRelayFrame(
+    JSON.stringify({ type: "session.update", protocol: TORUS_DUPLEX_PROTOCOL, torus: { cbf_h: 1.0 } }),
+    { maxBytes: 4096 },
+  );
+  assert.equal(ok.adopt, true);
+  assert.equal(ok.cbfH, 1.0);
+  assert.equal(TORUS_DUPLEX_CONTROL_PATH, "/app/v1/torus/duplex");
+});
+
 test("evaluateHttpCors allows Origin-less health probes while blocking disallowed cross-origin callers", () => {
   const allowed = ["https://awktavian.github.io"];
 
-  // Non-browser probe (Fly.io health check / curl): no Origin header.
   const probe = evaluateHttpCors(undefined, allowed);
   assert.deepEqual(probe, {
     allowed: true,
@@ -91,17 +179,14 @@ test("evaluateHttpCors allows Origin-less health probes while blocking disallowe
     varyOrigin: true,
   });
 
-  // Allowed browser cross-origin request.
   assert.deepEqual(evaluateHttpCors("https://awktavian.github.io", allowed), {
     allowed: true,
     allowOriginHeader: "https://awktavian.github.io",
     varyOrigin: true,
   });
 
-  // Disallowed browser cross-origin request -> 403.
   assert.equal(evaluateHttpCors("https://evil.example", allowed).allowed, false);
 
-  // WebSocket upgrade still requires an explicit matching Origin when allowlist is set.
   assert.equal(isWsOriginAllowed(null, allowed), false);
   assert.equal(isWsOriginAllowed("", allowed), false);
   assert.equal(isWsOriginAllowed("https://awktavian.github.io", allowed), true);
@@ -130,150 +215,18 @@ test("TokenBucket enforces positive parameters and handles backwards clock skew"
   assert.equal(bucket.consume(), true);
   assert.equal(bucket.consume(), false);
 
-  // Backwards clock jump must not drive tokens negative.
   now = 500;
   assert.equal(bucket.consume(), false);
   assert.ok(bucket.tokens >= 0);
 
-  now = 600; // +100ms at 10 tok/s => 1 token
+  now = 600;
   assert.equal(bucket.consume(), true);
 });
 
-test("parseClaudeProxyConfig validates required env and port bounds", () => {
-  assert.equal(parseClaudeProxyConfig({}).ok, false);
-  assert.equal(
-    parseClaudeProxyConfig({
-      ANTHROPIC_API_KEY: "sk-ant-test",
-      CLAUDE_DIRECTOR_MODEL: "claude-opus-5-5",
-      CLAUDE_PROXY_PORT: "not-a-port",
-    }).ok,
-    false,
-  );
-  const valid = parseClaudeProxyConfig({
-    ANTHROPIC_API_KEY: "sk-ant-test",
-    CLAUDE_DIRECTOR_MODEL: "claude-opus-5-5",
-    // ART-H25: the director's prices join the required set — the same
-    // no-default env-price pattern as the OpenAI relay above.
-    CLAUDE_PRICE_TEXT_IN_PER_MTOK: "3",
-    CLAUDE_PRICE_TEXT_OUT_PER_MTOK: "15",
-  });
-  assert.equal(valid.ok, true);
-  assert.equal(valid.config.port, 8767);
+test("realtime-proxy Dockerfile copies every local JS module imported by server.js and omits deleted external proxies", () => {
+  assert.equal(existsSync(join(PROXY_DIR, "claude-proxy.js")), false, "claude-proxy.js must remain deleted");
+  assert.equal(existsSync(join(PROXY_DIR, "cost-meter.js")), false, "cost-meter.js must remain deleted");
 
-  const noPrices = parseClaudeProxyConfig({
-    ANTHROPIC_API_KEY: "sk-ant-test",
-    CLAUDE_DIRECTOR_MODEL: "claude-opus-5-5",
-  });
-  assert.equal(noPrices.ok, false, "claude-proxy must not boot on an unmetered cap");
-  assert.ok(
-    noPrices.missing.some((e) => e.startsWith("CLAUDE_PRICE_TEXT_IN_PER_MTOK")) &&
-      noPrices.missing.some((e) => e.startsWith("CLAUDE_PRICE_TEXT_OUT_PER_MTOK")),
-    "missing director prices must name themselves, like REALTIME_PRICE_*",
-  );
-});
-
-test("createDirectorSession preserves strict user/assistant alternation across API errors, bad JSON, and history eviction", async () => {
-  const sent = [];
-  const seenMessages = [];
-  let callCount = 0;
-
-  const session = createDirectorSession({
-    maxExchanges: 2,
-    send: (msg) => sent.push(msg),
-    streamTurn: async ({ messages }) => {
-      seenMessages.push(messages.map((m) => m.role));
-      callCount += 1;
-      if (callCount === 2) {
-        throw new Error("overloaded_error");
-      }
-      if (callCount === 3) {
-        return "not valid json";
-      }
-      return JSON.stringify({
-        scene_beat: `beat-${callCount}`,
-        actions: [{ character: "willie", action: "whistle", emotion: "happy", dialogue: null }],
-        audio_cues: ["whistle"],
-      });
-    },
-  });
-
-  // Tick 1 succeeds -> 1 exchange in history.
-  await session.enqueueTick({ tick_number: 1, elapsed_ms: 1000, scene_state: { characters: {} } });
-  // Tick 2 throws API error -> history must NOT keep an unpaired user message.
-  await session.enqueueTick({ tick_number: 2, elapsed_ms: 2000 });
-  // Tick 3 returns invalid JSON -> history must still stay clean.
-  await session.enqueueTick({ tick_number: 3, elapsed_ms: Number.NaN, scene_state: null });
-  // Ticks 4 and 5 succeed -> maxExchanges=2 trims oldest pair cleanly without shifting assistant to index 0.
-  await session.enqueueTick({ tick_number: 4, elapsed_ms: 4000, scene_state: {} });
-  await session.enqueueTick({ tick_number: 5, elapsed_ms: 5000, scene_state: {} });
-
-  for (const roles of seenMessages) {
-    assert.equal(roles[0], "user", `first message role must always be user, got ${roles.join(",")}`);
-    assert.equal(roles.at(-1), "user", `last message role must always be user, got ${roles.join(",")}`);
-    for (let i = 1; i < roles.length; i += 1) {
-      assert.notEqual(roles[i], roles[i - 1], `roles failed to alternate: ${roles.join(",")}`);
-    }
-  }
-
-  const snap = session.getHistorySnapshot();
-  assert.equal(snap.length, 4);
-  assert.deepEqual(
-    snap.map((m) => m.role),
-    ["user", "assistant", "user", "assistant"],
-  );
-  assert.ok(sent.some((m) => m.type === "error" && m.message === "overloaded_error"));
-  assert.ok(sent.some((m) => m.type === "error" && m.message === "Invalid JSON from AI"));
-  assert.equal(sent.filter((m) => m.type === "beat_complete").length, 3);
-});
-
-test("createDirectorSession serializes concurrent ticks and aborts active stream on disconnect", async () => {
-  const order = [];
-  let aborted = 0;
-  let releaseFirst;
-  const firstGate = new Promise((resolveGate) => {
-    releaseFirst = resolveGate;
-  });
-
-  const session = createDirectorSession({
-    send: (msg) => order.push(`send:${msg.type}`),
-    streamTurn: async ({ messages, registerStream }) => {
-      const n = JSON.parse(messages.at(-1).content).tick;
-      order.push(`start:${n}`);
-      registerStream({
-        abort() {
-          aborted += 1;
-        },
-      });
-      if (n === 1) await firstGate;
-      order.push(`finish:${n}`);
-      return JSON.stringify({ scene_beat: `b${n}`, actions: [] });
-    },
-  });
-
-  const p1 = session.enqueueTick({ tick_number: 1 });
-  const p2 = session.enqueueTick({ tick_number: 2 });
-
-  // Tick 2 must not start before tick 1 finishes.
-  await new Promise((r) => setTimeout(r, 10));
-  assert.deepEqual(order, ["start:1"]);
-
-  session.close();
-  assert.equal(aborted, 1, "closing the session must abort the in-flight stream");
-
-  releaseFirst();
-  await Promise.all([p1, p2]);
-  // After close(), neither tick 1's send nor tick 2's API call should run.
-  assert.ok(!order.includes("start:2"), "queued tick must not fire after client disconnect");
-  assert.ok(!order.some((x) => x.startsWith("send:")), "no frames may be sent after close()");
-
-  // Missing scene_state serializes safely without throwing.
-  const payload = JSON.parse(buildSceneTickUserContent({ tick_number: 7 }));
-  assert.equal(payload.tick, 7);
-  assert.equal(payload.elapsed_seconds, 0);
-  assert.deepEqual(payload.recent_events, []);
-});
-
-test("realtime-proxy Dockerfile copies every local JS module imported by server.js and claude-proxy.js", () => {
   const dockerfile = readFileSync(join(PROXY_DIR, "Dockerfile"), "utf8");
   const copied = new Set();
   for (const line of dockerfile.split("\n")) {
@@ -282,7 +235,7 @@ test("realtime-proxy Dockerfile copies every local JS module imported by server.
     for (const token of m[1].trim().split(/\s+/)) copied.add(token);
   }
 
-  const required = new Set(["server.js", "claude-proxy.js"]);
+  const required = new Set(["server.js"]);
   const queue = [...required];
   while (queue.length > 0) {
     const file = queue.pop();

@@ -208,7 +208,7 @@ test("voice-enabled pages resolve a real proxy endpoint with no localhost guess"
       ({ p, c }) => window.resolveRealtimeEndpoint("voice", { params: { project: p, colony: c } }),
       { p: project, c: colony },
     );
-    expect(resolved, path).toBe(`ws://127.0.0.1:8766/?project=${project}&colony=${colony}`);
+    expect(resolved, path).toBe(`ws://127.0.0.1:8791/v1/realtime?project=${project}&colony=${colony}`);
 
     // A published origin must NOT silently become localhost.
     const published = await page.evaluate(
@@ -217,7 +217,7 @@ test("voice-enabled pages resolve a real proxy endpoint with no localhost guess"
       { p: project, c: colony },
     );
     expect(published, path).toBe(
-      `wss://kagami-realtime-proxy.fly.dev/?project=${project}&colony=${colony}`,
+      `wss://kagami-realtime-proxy.fly.dev/v1/realtime?project=${project}&colony=${colony}`,
     );
 
     // The scene director has no deployed proxy; asking for one off localhost
@@ -232,7 +232,7 @@ test("voice-enabled pages resolve a real proxy endpoint with no localhost guess"
     });
     expect(directorError, path).not.toBeNull();
     expect(directorError.name, path).toBe("RealtimeEndpointUnavailable");
-    expect(directorError.message, path).toContain("claude-proxy.js");
+    expect(directorError.message, path).toContain("torus.llm-duplex/1");
 
     // Every project key must have a real persona; the overlay no longer
     // substitutes a generic assistant for a missing one.

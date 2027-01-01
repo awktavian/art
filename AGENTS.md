@@ -18,7 +18,7 @@ Multi-project portfolio of interactive web apps and shared libraries. Canonical 
 | **collapse/** | Domino cascade film gallery | `index.html` | static |
 | **gen/** | Generative art gallery | `index.html` | static |
 | **patent-portfolio/** | 3D patent museum (Three.js) | `index.html` | static |
-| **realtime-proxy/** | OpenAI Realtime relay | `server.js` | 8766 |
+| **realtime-proxy/** | Unified Torus full-duplex relay (`torus.llm-duplex/1`) | `server.js` | 8766 → 8791 |
 
 (`medverify/` is a separate repository living inside this tree; it is ignored
 here and not published with the portfolio — see `docs/DEPLOY-STATUS.md`.)
@@ -29,7 +29,7 @@ here and not published with the portfolio — see `docs/DEPLOY-STATUS.md`.)
 
 ```
 Static Portfolio (GitHub Pages)      Satellite Services (Fly.io)
-├── 108-work inventory         ───→  realtime-proxy.fly.dev (OpenAI voice relay)
+├── 108-work inventory         ───→  realtime-proxy.fly.dev (Unified Torus full-duplex relay)
 ├── Generative art (gen/)
 ├── 3D experiences (Three.js)
 ├── Games & puzzles
@@ -141,7 +141,7 @@ Claude has direct access to the Vercel platform via MCP. Use these tools for all
 - **Clue Architecture Tour**: Clue-themed mansion exploration
 
 ### Voice-Enabled AI Interfaces
-- OpenAI Realtime API via WebSocket relay (realtime-proxy)
+- Unified Kagami Torus full-duplex realtime interface (`torus.llm-duplex/1` via `realtime-proxy/server.js` → `ws://127.0.0.1:8791/v1/realtime` + `/app/v1/torus/duplex`)
 - 7 AI voice personas mapped to Fano colonies with catastrophe theory personalities
 - Per-project perception/action tool systems for AI sensorimotor interaction
 
@@ -151,99 +151,37 @@ Claude has direct access to the Vercel platform via MCP. Use these tools for all
 Browser (any art project)
   └── VoiceOverlay.init({ project, tools, onFunctionCall })
         └── RealtimeVoice client (lib/realtime-voice.js)
-              └── resolveRealtimeEndpoint('voice')  (lib/realtime-endpoint.js)
-                    └── WebSocket → realtime-proxy?project=X&colony=Y  (both required)
-                    └── WebSocket → wss://api.openai.com/v1/realtime
+              └── resolveRealtimeEndpoint('voice' | 'director')  (lib/realtime-endpoint.js)
+                    └── WebSocket → realtime-proxy/server.js?project=X&colony=Y  (both required)
+                    └── WebSocket → TORUS_DUPLEX_URL (ws://127.0.0.1:8791/v1/realtime, torus.llm-duplex/1)
 ```
 
-**Model**: required via `REALTIME_MODEL` — there is no default. `realtime-proxy/fly.toml`
-sets `gpt-realtime` together with its four `REALTIME_PRICE_*_PER_MTOK` values
-(source: https://developers.openai.com/api/docs/pricing, read 2026-09-04). The former
-built-in default `gpt-4o-realtime-preview` is no longer on that page, which is why the
-default was removed rather than updated.
+**Unified Torus Full-Duplex Protocol**: `torus.llm-duplex/1` with `X-Z8-Torus-*` handshake headers,
+16-slot Hopf-recurrent budget (`16:12-16` with Frey duplex weld slots `[12, 16)`), and fail-closed
+CBF safety barrier (`h >= 0`). External model endpoints (`api.openai.com`, `api.anthropic.com`,
+`openrouter.ai`, etc.) and external proxy wrappers (`claude-proxy.js`, `cost-meter.js`) are deleted
+and rejected fail-closed by `proxy-guards.js`, `realtime-endpoint.js`, `realtime-voice.js`, and
+`scene-director.js`.
 
 **Proxy**: `realtime-proxy/server.js` — token bucket rate limiting (10 msg/s, burst 30),
-per-session cost caps ($2 default), max 5 concurrent sessions. Every inbound relay frame
-passes a per-frame door before it reaches any sink: text JSON event, bounded —
-`MAX_CLIENT_FRAME_BYTES` (default 256 KiB, the size `lib/realtime-voice.js` pins for one
-audio delta) for client→upstream and `MAX_UPSTREAM_FRAME_BYTES` (default 1 MiB) for
-upstream→client, with the same ceilings set as ws `maxPayload` on both sockets (the library
-default is 100 MiB/frame, several times the fly machine's 256 MB RAM). Claude-proxy ticks
-carry the same door via `MAX_FRAME_BYTES`, the same admission trio (`MAX_SESSIONS` /
-`RATE_*` / `ALLOWED_ORIGINS`, closes 4003/4029), and — since ART-H25 — the same cost cap:
-every director turn's `usage` block (Anthropic's own `input_tokens`/`output_tokens`) is
-metered through the shared `CostMeter` at `CLAUDE_PRICE_TEXT_{IN,OUT}_PER_MTOK`, and a
-session at `SESSION_COST_CAP` cents is cut close **4028** at its next tick, answered on the
-error channel first. Since ART-H26 the director also answers the operator read
-server.js has, and since ART-H27 the two read surfaces are one contract:
-`claude-proxy` `/health` answers server.js's published body
-(`{status, sessions, maxSessions, uptime}`) and `/health`+`/stats` sit behind the
-same `evaluateHttpCors` origin gate (disallowed Origin 403s, origin-less probes
-still reachable), with `/stats` rows carrying the live per-session meter. Cost is metered from the provider's
-`usage` block — OpenAI's `response.done`, Anthropic's final message — never estimated per
-message; both proxies' `/stats` rows
-carry `metered: false` until the first response is billed, so a zero there means
-"nothing charged yet" and not "measured as free" — and an over-cap director session
-is therefore readable in `/stats` before its next tick is cut. Since ART-H28 the
-disconnect **logs** are one format too: both cleanup paths print
-`[id] Session ended — <duration>s, <in>↑ <out>↓, <cents>¢ metered over <n> response(s)`
-(or `nothing billed (…)` until the first bill), so end-of-session spend survives in
-stdout after the `/stats` row drops at the transport close event; since ART-H29 the
-**shutdowns** are one contract too — `server.js`'s shutdown calls its cleanup per
-session and `claude-proxy` walks its ledger through the same one-shot guard at close
-code **1001** `Server shutting down`, so every row's spend lands in stdout before
-either proxy exits. Since ART-H30 the connect/disconnect **surrounding** lines are
-a deliberate per-proxy decision, not drift: the relay prints identity
-(`[s-N] Client connected from <ip> (<origin>) — project:<p> colony:<c>`, then
-`[s-N] Client disconnected` — its ledger row is added AFTER the accept log, so a
-capacity read there would exclude the session just admitted), and the director
-prints capacity (`[claude-proxy] Client connected (n/5)` /
-`Client disconnected (n/5)` — read after the ledger add/drop, no project/colony
-identity exists in its protocol). Both share the `Client connected` /
-`Client disconnected` grep nouns, one print site each, pinned key-for-key by the
-ART-H30 fence plus behavioral legs. Since ART-H31 the **error/reject band** is
-decided the same way: the transport-error and frame-reject nouns stay honest
-per-file shapes (relay `[s-N] Client error:`, director `[claude-proxy] Socket
-error:`; relay `[s-N] Client frame rejected (v)` + `[s-N] Upstream frame
-rejected (v)`, director `[claude-proxy] Frame rejected (v)`; the relay's
-`Upstream …` lifecycle sites and the director's `API error:` / `Failed to parse
-response:` / `Error:` channels each stay in their own file — no upstream socket,
-no content parser, by construction), pinned key-for-key by the ART-H31 fence;
-and every refusal the pair used to make silently now prints ONE shared census
-line at the door — `[reject] <who> <reason> (<code>, <knob>)` — so
-`grep '[reject]'` counts 4003 origin refuses, 4029 capacity refuses and 4028
-cost-cap cuts on both proxies, naming the knob (`ALLOWED_ORIGINS` /
-`MAX_SESSIONS` / `SESSION_COST_CAP`) an operator would turn; the relay's
-pre-existing 4400 query-param refusal line stays untouched (its door is the
-protocol, not an env knob). Since ART-H32 the **rate door** joins that census:
-a refused frame or tick prints `[reject] <id> rate limited (retry <N>ms,
-RATE_TOKENS_PER_SEC)`, at most once per refill window per session — the window
-is the very `retry_after_ms` quantum the refused frame carries, and the
-throttle state is a closure local beside each bucket, never global, so one
-abusive client cannot silence another's refusals and a chatty client cannot
-flood stdout. The HTTP disallowed-Origin **403** stays a deliberate silence:
-a per-request probe band has no fair O(1) throttle (per-connection IS
-unthrottled; a keyed throttle grows unbounded state on attacker-chosen keys)
-and the byte-pinned 403 body already names the refusal to its caller (H26/H27
-bodies untouched). Both decisions are mechanically pinned — the rate line, its
-guard and the silent 403 block in the ART-H32 clause of the same H31 fence,
-with the flood bound proven by execution. Since ART-H33 that proof runs on a
-harness **virtual clock**: each bucket is minted with the shared guards'
-`nowFn` seam explicit (`Date.now` as the third constructor arg — the
-parameter's own default, so shipped runtime behavior is byte-identical), the
-node:vm harness can swap its context `Date`, and the rate legs advance time
-instead of sleeping 150 ms against the 100 ms window — no timing-dependent
-leg left in the suite, and the whole wall-clock surface of the pair (four
-`Date.now()` read sites per proxy plus the seam) is fence-pinned so a future
-silent time read reddens the harness, not a nightly under load. The
-`project` and `colony` query params are required — a connection missing
-either is closed with 4400.
+max 5 concurrent sessions, origin allowlist (`ALLOWED_ORIGINS`), required `project` and `colony`
+query params (close 4400). Every inbound relay frame passes `evaluateRelayFrame` before it reaches
+any sink: text JSON event, bounded (`MAX_CLIENT_FRAME_BYTES` default 256 KiB, `MAX_UPSTREAM_FRAME_BYTES`
+default 1 MiB, pinned as ws `maxPayload` on both sockets), Torus protocol validation, and fail-closed
+CBF `h >= 0` enforcement (client breach closes 4403, upstream breach closes 4503, answering
+`torus.cbf.refused` first). HTTP surfaces (`/health`, `/stats`, `/app/v1/torus/duplex`) sit behind
+`evaluateHttpCors` (silent 403 on disallowed Origin, origin-less probes allowed). Refusal census
+lines follow `[reject] <who> <reason> (<code>, <knob>)` with per-session throttled rate-limit
+logging (ART-H32) and explicit `Date.now` clock seam (ART-H33). Clean one-shot teardown (`cleanup`)
+and graceful `SIGINT`/`SIGTERM` shutdown close all active sessions with `1001 'Server shutting down'`.
 
 **Shared libraries** (lib/):
-- `realtime-endpoint.js` — the ONE place a proxy URL is decided; no silent localhost
-  default, throws `RealtimeEndpointUnavailable` naming the service when none exists
+- `realtime-endpoint.js` — the ONE place a Torus duplex endpoint is decided; rejects external model
+  hosts fail-closed, throws `RealtimeEndpointUnavailable` naming the service when none exists
 - `realtime-voice.js` — Push-to-talk mic capture (PCM16 24kHz), audio playback, function
-  call routing. `proxyUrl` and `voice` are required constructor options
+  call routing over `torus.llm-duplex/1` with fail-closed CBF barrier checks. `proxyUrl` and `voice`
+  are required constructor options
+- `scene-director.js` — Real-time scene direction over the unified Torus duplex interface
 - `kagami-voices.js` — Colony→voice→personality mapping (7 colonies + orchestrator, catastrophe types); colors and the header Fano table are pinned to the genome by `tests/unit/identity-coherence.test.mjs`
 - `voice-overlay.js` — Drop-in voice UI (floating toggle + transcript panel). Key V to toggle, hold Space to talk
 
@@ -283,24 +221,19 @@ Every voice-enabled project provides two tool categories:
 
 ```bash
 cd realtime-proxy
-OPENAI_API_KEY=sk-... \
-REALTIME_MODEL=gpt-realtime \
-REALTIME_PRICE_TEXT_IN_PER_MTOK=4 REALTIME_PRICE_TEXT_OUT_PER_MTOK=24 \
-REALTIME_PRICE_AUDIO_IN_PER_MTOK=32 REALTIME_PRICE_AUDIO_OUT_PER_MTOK=64 \
+TORUS_DUPLEX_URL=ws://127.0.0.1:8791/v1/realtime \
+TORUS_DUPLEX_PROTOCOL=torus.llm-duplex/1 \
 npm start
 ```
 
-The proxy refuses to start without all six, naming each missing one. The claude
-scene director additionally requires `CLAUDE_DIRECTOR_MODEL` and both
-`CLAUDE_PRICE_TEXT_*_PER_MTOK` prices — the same no-default rule: the cap is only
-as real as the prices behind it.
+No external model API keys are required or accepted. External model hostnames
+are rejected fail-closed at startup.
 
 Health: `http://localhost:8766/health`
 Stats: `http://localhost:8766/stats`
-Claude director (when run): health `http://localhost:8767/health`, stats
-`http://localhost:8767/stats` — same body shape and origin gate (ART-H26 gate,
-ART-H27 `/health` unification; `tests/unit/art-realtime-relay-frames.test.mjs`
-pins both).
+Torus duplex control: `http://localhost:8766/app/v1/torus/duplex`
+(`tests/unit/art-realtime-relay-frames.test.mjs` pins all HTTP routes, origin
+gates, frame doors, CBF `h >= 0` enforcement, and zero-external-model invariants.)
 
 ## Other Shared Libraries (lib/)
 

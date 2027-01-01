@@ -1,10 +1,12 @@
 /**
- * lib/realtime-voice.js — the client must not invent an endpoint or a persona.
+ * lib/realtime-voice.js — unified Torus full-duplex voice client tests.
  *
- * Both defaults removed here were silent substitutions on a product path:
- * `ws://localhost:8766` sent a published page at a developer's laptop, and
- * `alloy` replaced a project's colony voice whenever kagami-voices.js failed
- * to load, making a missing persona indistinguishable from Kagami's own.
+ * Verifies:
+ *   - No silent endpoint or persona defaults.
+ *   - External model hosts rejected fail-closed in proxyUrl.
+ *   - Outbound frames carry torus.llm-duplex/1 framing with no external models (no whisper-1).
+ *   - Fail-closed CBF safety barrier enforcement (h < 0 / torus.cbf.refused disconnects).
+ *   - Lifecycle, PCM16 validation, function calls, and mic/audio cleanup.
  */
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -23,16 +25,28 @@ function caught(fn) {
   return assert.fail("expected a throw — a silent default is the bug under test");
 }
 
-test("a missing proxyUrl throws and names realtime-endpoint.js", () => {
+test("a missing proxyUrl throws and names realtime-endpoint.js and port 8791", () => {
   const err = caught(() => new (RealtimeVoice())({ voice: "echo" }));
   assert.equal(err.name, "TypeError");
   assert.match(err.message, /proxyUrl is required/);
   assert.match(err.message, /resolveRealtimeEndpoint/);
-  assert.match(err.message, /8766/);
+  assert.match(err.message, /8791/);
+});
+
+test("external model hosts in proxyUrl are rejected fail-closed", () => {
+  for (const external of [
+    "wss://api.openai.com/v1/realtime",
+    "wss://api.anthropic.com/v1/messages",
+    "wss://openrouter.ai/v1/realtime",
+  ]) {
+    const err = caught(() => new (RealtimeVoice())({ proxyUrl: external, voice: "echo" }));
+    assert.equal(err.name, "TypeError");
+    assert.match(err.message, /external model/i);
+  }
 });
 
 test("a missing voice throws and names kagami-voices.js", () => {
-  const err = caught(() => new (RealtimeVoice())({ proxyUrl: "wss://p.example" }));
+  const err = caught(() => new (RealtimeVoice())({ proxyUrl: "wss://p.example/v1/realtime" }));
   assert.equal(err.name, "TypeError");
   assert.match(err.message, /voice is required/);
   assert.match(err.message, /kagami-voices\.js/);
@@ -43,16 +57,17 @@ test("an empty-string proxyUrl is rejected, not treated as present", () => {
   assert.match(err.message, /proxyUrl is required/);
 });
 
-test("both supplied constructs and keeps them verbatim", () => {
-  const v = new (RealtimeVoice())({ proxyUrl: "wss://p.example/?project=clue", voice: "onyx" });
-  assert.equal(v.proxyUrl, "wss://p.example/?project=clue");
+test("both supplied constructs and keeps them verbatim with Torus duplex protocol", () => {
+  const v = new (RealtimeVoice())({ proxyUrl: "wss://p.example/v1/realtime?project=clue", voice: "onyx" });
+  assert.equal(v.proxyUrl, "wss://p.example/v1/realtime?project=clue");
   assert.equal(v.voice, "onyx");
+  assert.equal(v.protocol, "torus.llm-duplex/1");
   assert.equal(v.state, "disconnected");
 });
 
 test("whitespace-only proxyUrl or voice is rejected", () => {
   assert.match(caught(() => new (RealtimeVoice())({ proxyUrl: "   ", voice: "echo" })).message, /proxyUrl is required/);
-  assert.match(caught(() => new (RealtimeVoice())({ proxyUrl: "wss://p.example", voice: " \t " })).message, /voice is required/);
+  assert.match(caught(() => new (RealtimeVoice())({ proxyUrl: "wss://p.example/v1/realtime", voice: " \t " })).message, /voice is required/);
 });
 
 function makeMockWsClass() {
@@ -79,14 +94,14 @@ function makeMockWsClass() {
   return { MockWebSocket, instances };
 }
 
-test("connect() rejects on pre-ready close (e.g. 4400) and clears ws so reconnect works", async () => {
+test("connect() sends torus.llm-duplex/1 session.update without whisper-1 and clears ws on pre-ready close", async () => {
   const { MockWebSocket, instances } = makeMockWsClass();
   const { RealtimeVoice: RV } = loadBrowserLib("lib/realtime-voice.js", {
     WebSocket: MockWebSocket,
     setTimeout,
     clearTimeout,
   });
-  const v = new RV({ proxyUrl: "wss://p.example/?project=clue&colony=kagami", voice: "alloy" });
+  const v = new RV({ proxyUrl: "wss://p.example/v1/realtime?project=clue&colony=kagami", voice: "alloy" });
 
   const p1 = v.connect();
   assert.equal(instances.length, 1);
@@ -95,29 +110,69 @@ test("connect() rejects on pre-ready close (e.g. 4400) and clears ws so reconnec
   assert.equal(v.ws, null);
   assert.equal(v.state, "disconnected");
 
-  // Reconnecting after server close must open a fresh socket rather than no-oping.
   const p2 = v.connect();
   assert.equal(instances.length, 2);
-  instances[1].onmessage({ data: JSON.stringify({ type: "proxy.session.created", session_id: "s-2" }) });
+  instances[1].onmessage({
+    data: JSON.stringify({ type: "proxy.session.created", protocol: "torus.llm-duplex/1", session_id: "s-2" }),
+  });
   await p2;
   assert.equal(v.state, "ready");
   assert.equal(v.sessionId, "s-2");
+  assert.equal(instances[1].sent.length, 1);
+  assert.equal(instances[1].sent[0].type, "session.update");
+  assert.equal(instances[1].sent[0].protocol, "torus.llm-duplex/1");
+  assert.equal(instances[1].sent[0].torus.slots, "16:12-16");
+  assert.equal(instances[1].sent[0].session.input_audio_transcription.enabled, true);
+  assert.equal("model" in instances[1].sent[0].session.input_audio_transcription, false);
   v.disconnect();
 });
 
-test("proxy.session.cost routes to onCostUpdate and malformed JSON routes to onError", async () => {
+test("fail-closed CBF barrier violation (h < 0 or torus.cbf.refused) reports error and disconnects", async () => {
   const { MockWebSocket, instances } = makeMockWsClass();
   const { RealtimeVoice: RV } = loadBrowserLib("lib/realtime-voice.js", {
     WebSocket: MockWebSocket,
     setTimeout,
     clearTimeout,
   });
-  const costs = [];
   const errors = [];
   const v = new RV({
-    proxyUrl: "wss://p.example/?project=clue&colony=kagami",
+    proxyUrl: "wss://p.example/v1/realtime?project=clue&colony=kagami",
     voice: "alloy",
-    onCostUpdate: (c) => costs.push(c),
+    onError: (e) => errors.push(e),
+  });
+
+  const conn = v.connect();
+  const ws = instances[0];
+  ws.onmessage({ data: JSON.stringify({ type: "proxy.session.created", session_id: "s-cbf" }) });
+  await conn;
+
+  ws.onmessage({ data: JSON.stringify({ type: "response.audio.delta", torus: { cbf_h: -0.25 }, delta: "AAAA" }) });
+  assert.equal(v.state, "disconnected");
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /CBF barrier/i);
+
+  // Also test explicit torus.cbf.refused frame.
+  const conn2 = v.connect();
+  const ws2 = instances[1];
+  ws2.onmessage({ data: JSON.stringify({ type: "proxy.session.created", session_id: "s-cbf2" }) });
+  await conn2;
+  ws2.onmessage({ data: JSON.stringify({ type: "torus.cbf.refused", reason: "barrier breach", h: -0.1 }) });
+  assert.equal(v.state, "disconnected");
+  assert.equal(errors.length, 2);
+  assert.match(errors[1].message, /CBF barrier/i);
+});
+
+test("malformed JSON routes to onError", async () => {
+  const { MockWebSocket, instances } = makeMockWsClass();
+  const { RealtimeVoice: RV } = loadBrowserLib("lib/realtime-voice.js", {
+    WebSocket: MockWebSocket,
+    setTimeout,
+    clearTimeout,
+  });
+  const errors = [];
+  const v = new RV({
+    proxyUrl: "wss://p.example/v1/realtime?project=clue&colony=kagami",
+    voice: "alloy",
     onError: (e) => errors.push(e),
   });
 
@@ -126,17 +181,6 @@ test("proxy.session.cost routes to onCostUpdate and malformed JSON routes to onE
   ws.onmessage({ data: JSON.stringify({ type: "proxy.session.created", session_id: "s-1" }) });
   await conn;
 
-  const costMsg = {
-    type: "proxy.session.cost",
-    cost_cents: 12.5,
-    limit_cents: 200,
-    billed_responses: 1,
-    tokens: { textIn: 100, textOut: 50, audioIn: 0, audioOut: 0 },
-  };
-  ws.onmessage({ data: JSON.stringify(costMsg) });
-  assert.deepEqual(JSON.parse(JSON.stringify(costs)), [costMsg]);
-
-  // Malformed JSON must not throw uncaught out of onmessage.
   ws.onmessage({ data: "{not-json" });
   assert.equal(errors.length, 1);
   assert.equal(errors[0].name, "SyntaxError");
@@ -152,7 +196,7 @@ test("throwing onFunctionCall reports via onError and still returns function_cal
   });
   const errors = [];
   const v = new RV({
-    proxyUrl: "wss://p.example/?project=clue&colony=kagami",
+    proxyUrl: "wss://p.example/v1/realtime?project=clue&colony=kagami",
     voice: "alloy",
     onFunctionCall: async () => {
       throw new Error("boom in tool");
@@ -171,6 +215,7 @@ test("throwing onFunctionCall reports via onError and still returns function_cal
   assert.match(errors[0].message, /boom in tool/);
   assert.equal(ws.sent.length, 2);
   assert.equal(ws.sent[0].type, "conversation.item.create");
+  assert.equal(ws.sent[0].protocol, "torus.llm-duplex/1");
   assert.equal(ws.sent[0].item.call_id, "call_42");
   assert.deepEqual(JSON.parse(ws.sent[0].item.output), { ok: false, error: "boom in tool" });
   assert.equal(ws.sent[1].type, "response.create");
@@ -206,7 +251,7 @@ test("_playNext after disconnect stays disconnected rather than reverting to rea
     clearTimeout,
   });
   w.AudioContext = MockAudioContext;
-  const v = new w.RealtimeVoice({ proxyUrl: "wss://p.example/?project=clue&colony=kagami", voice: "alloy" });
+  const v = new w.RealtimeVoice({ proxyUrl: "wss://p.example/v1/realtime?project=clue&colony=kagami", voice: "alloy" });
   v._audioQueue.push(new Int16Array([0, 1000]));
   const playPromise = v._playNext();
   assert.equal(v.state, "speaking");
@@ -246,7 +291,7 @@ test("_queueAudio rejects odd-byte PCM16 deltas via onError and ignores empty de
 
   const errors = [];
   const v = new w.RealtimeVoice({
-    proxyUrl: "wss://p.example/?project=clue&colony=kagami",
+    proxyUrl: "wss://p.example/v1/realtime?project=clue&colony=kagami",
     voice: "alloy",
     onError: (e) => errors.push(e),
   });
@@ -255,14 +300,12 @@ test("_queueAudio rejects odd-byte PCM16 deltas via onError and ignores empty de
   ws.onmessage({ data: JSON.stringify({ type: "proxy.session.created", session_id: "s-pcm" }) });
   await conn;
 
-  // Empty base64 delta must not throw or call createBuffer(1, 0, ...).
   assert.doesNotThrow(() => {
     ws.onmessage({ data: JSON.stringify({ type: "response.audio.delta", delta: "" }) });
   });
   assert.equal(errors.length, 0);
   assert.equal(createBufferCalls, 0);
 
-  // Odd byte-length base64 ("AA==" -> 1 byte) previously threw uncaught RangeError in Int16Array.
   assert.doesNotThrow(() => {
     ws.onmessage({ data: JSON.stringify({ type: "response.audio.delta", delta: "AA==" }) });
   });
@@ -301,19 +344,17 @@ test("startListening() cancelled by stopListening() or disconnect() mid-getUserM
   });
   w.AudioContext = MockAudioContext;
 
-  const v = new w.RealtimeVoice({ proxyUrl: "wss://p.example/?project=clue&colony=kagami", voice: "alloy" });
+  const v = new w.RealtimeVoice({ proxyUrl: "wss://p.example/v1/realtime?project=clue&colony=kagami", voice: "alloy" });
   const conn = v.connect();
   const ws = instances[0];
   ws.onmessage({ data: JSON.stringify({ type: "proxy.session.created", session_id: "s-mic" }) });
   await conn;
   ws.sent.length = 0;
 
-  // Overlapping startListening() before getUserMedia settles must only invoke getUserMedia once.
   const p1 = v.startListening();
   const p2 = v.startListening();
   assert.equal(gumCalls, 1);
 
-  // User releases push-to-talk before getUserMedia resolves.
   v.stopListening();
   assert.equal(ws.sent.length, 0, "must not commit an empty buffer when capture never started");
 
@@ -326,7 +367,6 @@ test("startListening() cancelled by stopListening() or disconnect() mid-getUserM
   assert.equal(v.state, "ready");
   assert.equal(v.mediaStream, null);
 
-  // Same race when disconnect() happens while getUserMedia is pending.
   const p3 = v.startListening();
   assert.equal(gumCalls, 2);
   v.disconnect();
@@ -365,7 +405,7 @@ test("startListening() stops acquired MediaStream tracks if AudioContext setup t
 
   const errors = [];
   const v = new w.RealtimeVoice({
-    proxyUrl: "wss://p.example/?project=clue&colony=kagami",
+    proxyUrl: "wss://p.example/v1/realtime?project=clue&colony=kagami",
     voice: "alloy",
     onError: (e) => errors.push(e),
   });
@@ -414,7 +454,7 @@ test("disconnect() during _playNext stops active BufferSourceNode immediately", 
   });
   w.AudioContext = MockAudioContext;
 
-  const v = new w.RealtimeVoice({ proxyUrl: "wss://p.example/?project=clue&colony=kagami", voice: "alloy" });
+  const v = new w.RealtimeVoice({ proxyUrl: "wss://p.example/v1/realtime?project=clue&colony=kagami", voice: "alloy" });
   v._audioQueue.push(new Int16Array([0, 1000]));
   const playPromise = v._playNext();
   assert.equal(v.state, "speaking");

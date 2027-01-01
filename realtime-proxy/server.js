@@ -1,59 +1,50 @@
 /**
- * OpenAI Realtime API — WebSocket Relay Proxy
- * ============================================
- * Proxies client WebSocket connections to wss://api.openai.com/v1/realtime
+ * Unified Torus Full-Duplex Realtime WebSocket Relay (`torus.llm-duplex/1`)
+ * =========================================================================
+ * Relays client WebSocket connections (voice + scene director) directly to the
+ * unified Kagami Torus full-duplex realtime interface
+ * (`TORUS_DUPLEX_URL`, default `ws://127.0.0.1:8791/v1/realtime`) and exposes
+ * the `/app/v1/torus/duplex`, `/health`, and `/stats` HTTP surfaces behind the
+ * shared CORS origin gate.
  *
- * Features:
- *   - Token bucket rate limiting (per-IP, per-session)
- *   - Per-session cost tracking with configurable caps
- *   - Connection pool with max concurrent sessions
- *   - Health / stats HTTP endpoint
- *   - CORS-safe upgrade handling
- *   - Graceful shutdown
- *   - Refusal census on stdout (ART-H31): every session-scoped refusal prints
- *     one shared '[reject] <who> <reason> (<code>, <knob>)' line. ART-H32: the
- *     rate door joins it — '[reject] <id> rate limited (retry <N>ms,
- *     RATE_TOKENS_PER_SEC)' — printed at most once per refill window per
- *     session, so a chatty client cannot flood stdout; the disallowed-Origin
- *     HTTP 403 stays deliberately silent (a probe has no per-client state to
- *     throttle fairly, and the pinned 403 body is the refusal's record —
- *     ART-H32 fence).
- *   - ART-H33: the rate bucket's clock seam is explicit — the guards
- *     TokenBucket takes its nowFn third arg here, and Date.now is that
- *     parameter's own default, so shipped runtime behavior is unchanged.
- *     The node:vm harness swaps its context Date, so the refill window and
- *     the census window run on one virtual clock in tests.
+ * Security & hardening invariants preserved:
+ *   - Zero external model endpoints, SDKs, or API keys (external hosts rejected
+ *     fail-closed by `parseTorusDuplexUrl`).
+ *   - Canonical `X-Z8-Torus-*` handshake headers on every upstream Torus socket.
+ *   - Fail-closed CBF safety barrier (`h >= 0`) enforced on both client→upstream
+ *     and upstream→client frames before forwarding any actuation.
+ *   - Token bucket rate limiting (per-session) with ART-H32 per-session stdout
+ *     census throttle and ART-H33 explicit `Date.now` clock seam.
+ *   - Per-frame door (ART-H23) + ws `maxPayload` on both sockets.
+ *   - Connection pool with max concurrent sessions (close 4029).
+ *   - Origin allowlist on HTTP (silent 403) and WebSocket upgrade (close 4003).
+ *   - Required `project` and `colony` query params (close 4400).
+ *   - Refusal census on stdout (ART-H31/H32): `[reject] <who> <reason> (<code>, <knob>)`.
+ *   - Clean one-shot teardown (`cleanup`) and graceful `SIGINT`/`SIGTERM` shutdown.
  *
  * Environment:
- *   OPENAI_API_KEY       — required
- *   PROXY_PORT           — default 8766
- *   MAX_SESSIONS         — default 5
- *   SESSION_COST_CAP     — default $2.00 per session (in cents: 200)
- *   RATE_TOKENS_PER_SEC  — token bucket refill rate (default 10)
- *   RATE_BUCKET_MAX      — max burst tokens (default 30)
- *   MAX_CLIENT_FRAME_BYTES    — per-frame door for client→upstream frames and
- *                               the server's transport maxPayload (default 262144,
- *                               the size lib/realtime-voice.js pins for one audio
- *                               delta; hard max 8388608)
- *   MAX_UPSTREAM_FRAME_BYTES  — same for upstream→client frames and the outbound
- *                               socket's maxPayload (default 1048576; hard max
- *                               16777216). The ws default is 100 MiB per frame —
- *                               several times the RAM of the 256 MB fly machine.
- *   ALLOWED_ORIGINS      — comma-separated origins (default: all)
- *   REALTIME_MODEL       — required; the exact OpenAI Realtime model id
- *   REALTIME_PRICE_*     — required; USD per 1M tokens for that model, four
- *                          values: TEXT_IN, TEXT_OUT, AUDIO_IN, AUDIO_OUT.
- *                          Set from OpenAI's published price for REALTIME_MODEL.
- *
- * Cost accounting is metered from the `usage` block OpenAI returns on
- * `response.done`, never estimated per message. See CostMeter below.
+ *   TORUS_DUPLEX_URL          — default `ws://127.0.0.1:8791/v1/realtime`
+ *   TORUS_DUPLEX_PROTOCOL     — default `torus.llm-duplex/1` (must match)
+ *   PROXY_PORT                — default 8766
+ *   MAX_SESSIONS              — default 5
+ *   RATE_TOKENS_PER_SEC       — token bucket refill rate (default 10)
+ *   RATE_BUCKET_MAX           — max burst tokens (default 30)
+ *   MAX_CLIENT_FRAME_BYTES    — per-frame door + ws maxPayload (default 262144; hard max 8388608)
+ *   MAX_UPSTREAM_FRAME_BYTES  — per-frame door + ws maxPayload (default 1048576; hard max 16777216)
+ *   ALLOWED_ORIGINS           — comma-separated origins (default: all)
  */
 
 import { createServer } from 'http';
 import { WebSocketServer, WebSocket } from 'ws';
-import { CostMeter } from './cost-meter.js';
 import {
+  TORUS_DUPLEX_CONTROL_PATH,
+  TORUS_DUPLEX_PROTOCOL,
+  TORUS_FREY_SLOTS,
+  TORUS_GENESIS_RECEIPT,
+  TORUS_RESIDENT_SLOTS,
+  TORUS_SLOTS_HEADER,
   TokenBucket,
+  buildTorusDuplexHeaders,
   evaluateHttpCors,
   evaluateRelayFrame,
   isWsOriginAllowed,
@@ -78,77 +69,72 @@ function requireConfig() {
 const CONFIG = requireConfig();
 const {
   port: PORT,
-  openAiApiKey: OPENAI_API_KEY,
+  torusDuplexUrl: TORUS_DUPLEX_URL,
+  torusProtocol: TORUS_PROTOCOL,
   maxSessions: MAX_SESSIONS,
-  sessionCostCap: SESSION_COST_CAP,
   rateTokensPerSec: RATE_TOKENS_PER_SEC,
   rateBucketMax: RATE_BUCKET_MAX,
   maxClientFrameBytes: MAX_CLIENT_FRAME_BYTES,
   maxUpstreamFrameBytes: MAX_UPSTREAM_FRAME_BYTES,
   allowedOrigins: ALLOWED_ORIGINS,
-  realtimeModel: REALTIME_MODEL,
-  openAiRealtimeUrl: OPENAI_REALTIME_URL,
-  prices: PRICES,
 } = CONFIG;
 
 // ═══════════════════════════════════════════════════════════════════════════
 // SESSION TRACKER
 // ═══════════════════════════════════════════════════════════════════════════
 
-const sessions = new Map(); // sessionId -> { clientWs, upstreamWs, bucket, cost, created, ip, origin }
+const sessions = new Map();
 let sessionCounter = 0;
 
 function getSessionStats() {
   const active = [];
   const byProject = {};
   const byColony = {};
-  let totalCost = 0;
 
   for (const [id, s] of sessions) {
-    const info = {
+    active.push({
       id,
       ip: s.ip,
       origin: s.origin,
       project: s.projectId,
       colony: s.colonyId,
-      costCents: Math.round(s.meter.cents * 100) / 100,
-      // `metered: false` means no response has been billed yet, so costCents 0
-      // is "nothing charged", NOT "measured as free". Consumers must not read
-      // an unmetered zero as a measurement.
-      metered: s.meter.metered,
-      billedResponses: s.meter.responses,
-      tokens: { ...s.meter.tokens },
+      protocol: TORUS_PROTOCOL,
+      modality: s.modality,
+      slots: TORUS_SLOTS_HEADER,
+      stepSeq: s.stepSeq,
+      cbfH: s.cbfH,
+      receipt: s.receipt,
       messagesIn: s.messagesIn,
       messagesOut: s.messagesOut,
       created: s.created,
       durationSec: Math.round((Date.now() - s.created) / 1000),
-    };
-    active.push(info);
-    totalCost += s.meter.cents;
+    });
 
     byProject[s.projectId] = (byProject[s.projectId] || 0) + 1;
     byColony[s.colonyId] = (byColony[s.colonyId] || 0) + 1;
   }
 
   return {
+    protocol: TORUS_PROTOCOL,
+    upstream: TORUS_DUPLEX_URL,
+    duplexPath: TORUS_DUPLEX_CONTROL_PATH,
+    slots: TORUS_SLOTS_HEADER,
     active,
     total: sessionCounter,
     maxSessions: MAX_SESSIONS,
-    model: REALTIME_MODEL,
-    pricesUsdPerMTok: PRICES,
-    totalCostCents: Math.round(totalCost * 100) / 100,
     byProject,
     byColony,
   };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// HTTP SERVER (health + stats)
+// HTTP SERVER (health + stats + /app/v1/torus/duplex)
 // ═══════════════════════════════════════════════════════════════════════════
 
 const httpServer = createServer((req, res) => {
   // CORS — allow non-browser health/stats probes without an Origin header while
   // strictly enforcing ALLOWED_ORIGINS whenever an Origin header is present.
+  // Disallowed-Origin HTTP 403 stays deliberately silent (ART-H32 fence).
   const cors = evaluateHttpCors(req.headers.origin, ALLOWED_ORIGINS);
   if (cors.varyOrigin) {
     res.setHeader('Vary', 'Origin');
@@ -177,6 +163,7 @@ const httpServer = createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({
       status: 'ok',
+      protocol: TORUS_PROTOCOL,
       sessions: sessions.size,
       maxSessions: MAX_SESSIONS,
       uptime: process.uptime(),
@@ -190,8 +177,27 @@ const httpServer = createServer((req, res) => {
     return;
   }
 
+  if (pathname === TORUS_DUPLEX_CONTROL_PATH) {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      status: 'ok',
+      protocol: TORUS_PROTOCOL,
+      upstream: TORUS_DUPLEX_URL,
+      slots: TORUS_SLOTS_HEADER,
+      residentSlots: TORUS_RESIDENT_SLOTS,
+      freySlots: TORUS_FREY_SLOTS,
+      cbf: { h: 1.0, ok: true, policy: 'fail-closed' },
+      sessions: sessions.size,
+      maxSessions: MAX_SESSIONS,
+      uptime: process.uptime(),
+    }));
+    return;
+  }
+
   res.writeHead(404, { 'Content-Type': 'application/json' });
-  res.end(JSON.stringify({ error: 'Not found. Use /health or /stats, or connect via WebSocket.' }));
+  res.end(JSON.stringify({
+    error: `Not found. Use /health, /stats, or ${TORUS_DUPLEX_CONTROL_PATH}, or connect via WebSocket.`,
+  }));
 });
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -205,21 +211,11 @@ const httpServer = createServer((req, res) => {
 const wss = new WebSocketServer({ server: httpServer, maxPayload: MAX_CLIENT_FRAME_BYTES });
 
 wss.on('connection', (clientWs, req) => {
-  // `null`, not the string 'unknown': a session with no Origin header and one
-  // from a client that literally sent Origin: unknown must stay distinguishable
-  // in /stats. Absent is a value; a stand-in string is not.
   const ip = req.headers['x-forwarded-for']?.split(',')[0]?.trim() || req.socket.remoteAddress || null;
   const origin = req.headers.origin ?? null;
 
   // Parse project/colony metadata from query params
-  // (e.g., ws://localhost:8766?project=robo-skip&colony=forge)
-  //
-  // These used to default to 'unknown' and 'kagami'. Both are lies in the stats
-  // table: 'unknown' is a project name no page ever sends, and 'kagami' silently
-  // attributed every unlabelled session to the orchestrator colony, inflating
-  // its byColony count with sessions that belong to someone else. The client
-  // always has both values (lib/realtime-endpoint.js sets them), so a missing
-  // one is a client bug and is reported as such rather than papered over.
+  // (e.g., ws://127.0.0.1:8791/v1/realtime?project=robo-skip&colony=forge)
   const url = parseRequestUrl(req.url);
   if (!url) {
     clientWs.close(4400, 'Malformed request URL');
@@ -231,72 +227,74 @@ wss.on('connection', (clientWs, req) => {
     const absent = [!projectId && 'project', !colonyId && 'colony'].filter(Boolean).join(' and ');
     console.warn(
       `[reject] ${ip ?? '(no client address)'} (${origin ?? '(no Origin header)'}) ` +
-        `omitted required query param(s): ${absent}`
+        `omitted required query param(s): ${absent}`,
     );
     clientWs.close(4400, `Missing required query parameter(s): ${absent}`);
     return;
   }
 
-  // Origin check — ART-H31: the refusal is censused, not silent. Every door in
-  // this pair that refuses or cuts a session prints the shared census shape
-  // (identical in claude-proxy.js): the bracketed reject noun, who was refused,
-  // why, the close code, and the env knob an operator would turn. Admitted
-  // sessions were always countable in stdout; refused ones now are too.
+  // Origin check — ART-H31 shared refusal census shape.
   if (!isWsOriginAllowed(origin, ALLOWED_ORIGINS)) {
     console.warn(
       `[reject] ${ip ?? '(no client address)'} (${origin ?? '(no Origin header)'}) ` +
-        `origin not allowed (4003, ALLOWED_ORIGINS)`
+        `origin not allowed (4003, ALLOWED_ORIGINS)`,
     );
     clientWs.close(4003, 'Origin not allowed');
     return;
   }
 
-  // Capacity check — the size read is pre-add here, exactly as in claude-proxy,
-  // so the shared (n/limit) census read is honest on both sides (the H30
-  // inclusion asymmetry lives at the accept line, not this door).
+  // Capacity check — pre-add size read so the census (n/limit) is honest.
   if (sessions.size >= MAX_SESSIONS) {
     console.warn(
       `[reject] ${ip ?? '(no client address)'} (${origin ?? '(no Origin header)'}) ` +
-        `at capacity ${sessions.size}/${MAX_SESSIONS} (4029, MAX_SESSIONS)`
+        `at capacity ${sessions.size}/${MAX_SESSIONS} (4029, MAX_SESSIONS)`,
     );
     clientWs.close(4029, `Server at capacity (${MAX_SESSIONS} sessions)`);
     return;
   }
 
   const sessionId = `s-${++sessionCounter}`;
-  // ART-H33: the bucket is minted with its clock seam EXPLICIT — the shared
-  // guards constructor takes nowFn as its third argument, and Date.now is
-  // that parameter's own default, so the shipped runtime is byte-for-byte
-  // the same clock. The node:vm harness replaces its context Date, which
-  // this call site resolves against, so the harness runs the refill and the
-  // census window below on ONE virtual clock and the rate legs can advance
-  // time instead of sleeping through it (timing-flake class, estate law).
+  const serviceParam = url.searchParams.get('service');
+  const modality = serviceParam === 'director' ? 'text+scene' : 'audio+text';
+  // ART-H33: explicit Date.now clock seam so virtual-clock tests advance refill
+  // and census windows deterministically without wall-clock sleeps.
   const bucket = new TokenBucket(RATE_TOKENS_PER_SEC, RATE_BUCKET_MAX, Date.now);
-  // ART-H32: per-session census throttle for the rate door below. The state
-  // lives in this closure beside the bucket — never global — so one abusive
-  // client cannot silence another session's refusals.
+  // ART-H32: per-session census throttle beside the bucket, never global.
   let rateRejectPrintedAt = 0;
-  const meter = new CostMeter(PRICES);
 
   console.log(
     `[${sessionId}] Client connected from ${ip ?? '(no client address)'} ` +
-      `(${origin ?? '(no Origin header)'}) — project:${projectId} colony:${colonyId}`
+      `(${origin ?? '(no Origin header)'}) — project:${projectId} colony:${colonyId}`,
   );
 
-  // Open upstream connection to OpenAI
-  const upstreamWs = new WebSocket(OPENAI_REALTIME_URL, {
+  // Open upstream connection to unified full-duplex Torus realtime interface
+  const upstreamHeaders = buildTorusDuplexHeaders({
+    sessionId,
+    stepSeq: 0,
+    receipt: TORUS_GENESIS_RECEIPT,
+    prevReceipt: TORUS_GENESIS_RECEIPT,
+    cbfH: 1.0,
+    slots: TORUS_SLOTS_HEADER,
+    damping: 1.0,
+    shadowOnly: false,
+    hodgeWeld: true,
+    modality,
+  });
+
+  const upstreamWs = new WebSocket(TORUS_DUPLEX_URL, {
     maxPayload: MAX_UPSTREAM_FRAME_BYTES,
-    headers: {
-      'Authorization': `Bearer ${OPENAI_API_KEY}`,
-      'OpenAI-Beta': 'realtime=v1',
-    },
+    headers: upstreamHeaders,
   });
 
   const session = {
     clientWs,
     upstreamWs,
     bucket,
-    meter,
+    modality,
+    stepSeq: 0,
+    cbfH: 1.0,
+    receipt: TORUS_GENESIS_RECEIPT,
+    prevReceipt: TORUS_GENESIS_RECEIPT,
     messagesIn: 0,
     messagesOut: 0,
     created: Date.now(),
@@ -307,64 +305,60 @@ wss.on('connection', (clientWs, req) => {
   };
   sessions.set(sessionId, session);
 
-  // ─── Upstream → Client ─────────────────────────────────────────────
+  // ─── Upstream (Torus Duplex) → Client ──────────────────────────────
   upstreamWs.on('open', () => {
-    console.log(`[${sessionId}] Upstream connected to OpenAI Realtime`);
-    // Send session ID to client
+    console.log(`[${sessionId}] Upstream connected to Torus duplex (${TORUS_DUPLEX_URL})`);
+    if (clientWs.readyState !== WebSocket.OPEN) return;
     clientWs.send(JSON.stringify({
       type: 'proxy.session.created',
+      protocol: TORUS_PROTOCOL,
       session_id: sessionId,
-      model: REALTIME_MODEL,
       project: projectId,
       colony: colonyId,
+      torus: {
+        protocol: TORUS_PROTOCOL,
+        slots: TORUS_SLOTS_HEADER,
+        cbf_h: session.cbfH,
+        receipt: session.receipt,
+        step_seq: session.stepSeq,
+      },
     }));
   });
 
   upstreamWs.on('message', (data, isBinary) => {
-    // Per-frame door first (ART-H23): text, valid JSON event, bounded — before
-    // any allocation, parse, metering, or forward. Upstream is the pinned
-    // OpenAI endpoint over TLS, but a frame that violates the protocol is
-    // still junk at this boundary; the session ends rather than absorbs it.
+    // Per-frame door + fail-closed CBF barrier check BEFORE forwarding.
     const frame = evaluateRelayFrame(data, { isBinary, maxBytes: MAX_UPSTREAM_FRAME_BYTES });
     if (!frame.adopt) {
+      if (frame.violation === 'cbf-barrier') {
+        if (clientWs.readyState === WebSocket.OPEN) {
+          clientWs.send(JSON.stringify({
+            type: 'torus.cbf.refused',
+            protocol: TORUS_PROTOCOL,
+            h: frame.h ?? null,
+            reason: 'Upstream CBF barrier violation (h < 0)',
+          }));
+        }
+        console.warn(`[reject] ${sessionId} upstream cbf barrier violation (4503, TORUS_CBF_H)`);
+        cleanup(sessionId, 4503, 'Upstream CBF barrier violation');
+        return;
+      }
       console.warn(`[${sessionId}] Upstream frame rejected (${frame.violation})`);
       cleanup(sessionId, 4503, 'Upstream frame rejected');
       return;
     }
     if (clientWs.readyState !== WebSocket.OPEN) return;
 
-    const msg = frame.text;
+    if (typeof frame.cbfH === 'number') {
+      session.cbfH = frame.cbfH;
+    }
+    const nextReceipt = frame.event.torus?.receipt ?? frame.event.receipt;
+    if (typeof nextReceipt === 'string' && nextReceipt.length > 0 && nextReceipt.length <= 128) {
+      session.prevReceipt = session.receipt;
+      session.receipt = nextReceipt;
+    }
     session.messagesOut++;
 
-    // Meter from the upstream `response.done` usage block. Messages without
-    // usage cost nothing here because nothing has been billed for them yet.
-    if (meter.record(frame.event)) {
-      clientWs.send(JSON.stringify({
-        type: 'proxy.session.cost',
-        cost_cents: Math.round(meter.cents * 100) / 100,
-        limit_cents: SESSION_COST_CAP,
-        billed_responses: meter.responses,
-        tokens: { ...meter.tokens },
-      }));
-
-      // Cost cap check — now against a metered number, not an invented one.
-      // ART-H31: the cut is censused by session id (this refusal HAS one) —
-      // before this, a 4028 cut left no console trace naming the cap anywhere
-      // in the pair; the Session ended summary records the spend, this line
-      // records why the session was ended.
-      if (meter.cents >= SESSION_COST_CAP) {
-        clientWs.send(JSON.stringify({
-          type: 'proxy.session.cost_limit',
-          cost_cents: Math.round(meter.cents * 100) / 100,
-          limit_cents: SESSION_COST_CAP,
-        }));
-        console.warn(`[reject] ${sessionId} cost limit reached (4028, SESSION_COST_CAP)`);
-        cleanup(sessionId, 4028, 'Session cost limit reached');
-        return;
-      }
-    }
-
-    clientWs.send(msg);
+    clientWs.send(frame.text);
   });
 
   upstreamWs.on('error', (err) => {
@@ -377,14 +371,24 @@ wss.on('connection', (clientWs, req) => {
     cleanup(sessionId, 4500, 'Upstream closed');
   });
 
-  // ─── Client → Upstream ─────────────────────────────────────────────
+  // ─── Client → Upstream (Torus Duplex) ──────────────────────────────
   clientWs.on('message', (data, isBinary) => {
-    // Per-frame door (ART-H23): only a bounded text JSON event is relayed. The
-    // token bucket counts frames; this is what caps the BYTES each frame may
-    // cost on the operator's OpenAI key. A violation closes the connection —
-    // real clients (lib/realtime-voice.js) send JSON.stringify'd objects only.
+    // Per-frame door + fail-closed CBF barrier check BEFORE forwarding.
     const frame = evaluateRelayFrame(data, { isBinary, maxBytes: MAX_CLIENT_FRAME_BYTES });
     if (!frame.adopt) {
+      if (frame.violation === 'cbf-barrier') {
+        if (clientWs.readyState === WebSocket.OPEN) {
+          clientWs.send(JSON.stringify({
+            type: 'torus.cbf.refused',
+            protocol: TORUS_PROTOCOL,
+            h: frame.h ?? null,
+            reason: 'Client CBF barrier violation (h < 0)',
+          }));
+        }
+        console.warn(`[reject] ${sessionId} cbf barrier violation (4403, TORUS_CBF_H)`);
+        cleanup(sessionId, 4403, 'CBF barrier violation');
+        return;
+      }
       console.warn(`[${sessionId}] Client frame rejected (${frame.violation})`);
       clientWs.close(
         frame.violation === 'oversize' ? 4413 : 4400,
@@ -399,27 +403,25 @@ wss.on('connection', (clientWs, req) => {
       const retryAfterMs = Math.ceil(1000 / RATE_TOKENS_PER_SEC);
       clientWs.send(JSON.stringify({
         type: 'proxy.rate_limited',
+        protocol: TORUS_PROTOCOL,
         retry_after_ms: retryAfterMs,
       }));
-      // ART-H32: the rate refusal joins the [reject] census — the last silent
-      // band in the pair (H31 rec 1). It is the one census event that repeats
-      // per FRAME, so it prints at most once per refill window: the window IS
-      // the retry_after_ms quantity handed to the client, the bucket's own
-      // refill quantum. The wire answer is unchanged — the census supplements
-      // the protocol, it does not replace it.
+      // ART-H32: rate refusal census throttled once per refill window per session.
       const now = Date.now();
       if (now - rateRejectPrintedAt >= retryAfterMs) {
         console.warn(
-          `[reject] ${sessionId} rate limited (retry ${retryAfterMs}ms, RATE_TOKENS_PER_SEC)`
+          `[reject] ${sessionId} rate limited (retry ${retryAfterMs}ms, RATE_TOKENS_PER_SEC)`,
         );
         rateRejectPrintedAt = now;
       }
       return;
     }
 
+    if (typeof frame.cbfH === 'number') {
+      session.cbfH = frame.cbfH;
+    }
     session.messagesIn++;
-    // Client frames are not billed here: the upstream `response.done` usage
-    // block already accounts for the input tokens they produced.
+    session.stepSeq++;
     upstreamWs.send(frame.text);
   });
 
@@ -445,10 +447,10 @@ function cleanup(sessionId, code = 1000, reason = 'Session ended') {
   sessions.delete(sessionId);
 
   const duration = Math.round((Date.now() - session.created) / 1000);
-  const cost = session.meter.metered
-    ? `${(Math.round(session.meter.cents * 100) / 100).toFixed(2)}¢ metered over ${session.meter.responses} response(s)`
-    : 'nothing billed (no response.done usage received)';
-  console.log(`[${sessionId}] Session ended — ${duration}s, ${session.messagesIn}↑ ${session.messagesOut}↓, ${cost}`);
+  console.log(
+    `[${sessionId}] Session ended — ${duration}s, ${session.messagesIn}↑ ${session.messagesOut}↓, ` +
+      `torus:${TORUS_DUPLEX_PROTOCOL} h=${session.cbfH} steps=${session.stepSeq}`,
+  );
 
   try {
     if (session.upstreamWs.readyState === WebSocket.OPEN) {
@@ -485,13 +487,13 @@ process.on('SIGTERM', shutdown);
 // ═══════════════════════════════════════════════════════════════════════════
 
 httpServer.listen(PORT, () => {
-  console.log(`OpenAI Realtime Proxy listening on :${PORT}`);
-  console.log(`  Model: ${REALTIME_MODEL}`);
-  console.log(`  Prices (USD/1M tok): text ${PRICES.textIn}/${PRICES.textOut}, audio ${PRICES.audioIn}/${PRICES.audioOut}`);
+  console.log(`Torus Full-Duplex Realtime Relay (${TORUS_PROTOCOL}) listening on :${PORT}`);
+  console.log(`  Upstream:     ${TORUS_DUPLEX_URL}`);
+  console.log(`  Duplex ctrl:  http://localhost:${PORT}${TORUS_DUPLEX_CONTROL_PATH}`);
+  console.log(`  Slots:        ${TORUS_SLOTS_HEADER} (CBF h >= 0 fail-closed)`);
   console.log(`  Max sessions: ${MAX_SESSIONS}`);
-  console.log(`  Cost cap: ${SESSION_COST_CAP}¢/session`);
-  console.log(`  Rate limit: ${RATE_TOKENS_PER_SEC} msg/s (burst: ${RATE_BUCKET_MAX})`);
-  console.log(`  Origins: ${ALLOWED_ORIGINS ? ALLOWED_ORIGINS.join(', ') : 'all'}`);
-  console.log(`  Health: http://localhost:${PORT}/health`);
-  console.log(`  Stats:  http://localhost:${PORT}/stats`);
+  console.log(`  Rate limit:   ${RATE_TOKENS_PER_SEC} msg/s (burst: ${RATE_BUCKET_MAX})`);
+  console.log(`  Origins:      ${ALLOWED_ORIGINS ? ALLOWED_ORIGINS.join(', ') : 'all'}`);
+  console.log(`  Health:       http://localhost:${PORT}/health`);
+  console.log(`  Stats:        http://localhost:${PORT}/stats`);
 });
